@@ -6,6 +6,7 @@
 #include "psp_runtime/save_data/savedata_crypto.hpp"
 #include "psp_runtime/save_data/savedata_store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -50,12 +51,25 @@ void test_savedata_crypto_and_store() {
     const std::vector<std::uint8_t> plain = {
         'P', 'E', 'A', 'C', 'E', '_', 'W', 'A', 'L', 'K', 'E', 'R', '_', 'U', 'L', 'U', 'S', '1', '0', '5', '0', '9'
     };
+    const std::size_t expected_padded_size = (plain.size() + 15u) & ~std::size_t{15u};
 
+    // Unaligned payload: PSP savedata pads encrypted payload to a 16-byte AES block boundary with zeros.
     const auto enc = pw::savedata::encrypt_data(plain, pw::savedata::CryptMode::Mode5, &game_key, random_seed);
-    assert(enc.size() > plain.size());
+    assert(enc.size() == pw::savedata::kEncryptedHeaderSize + expected_padded_size);
     const auto dec = pw::savedata::decrypt_data(enc, pw::savedata::CryptMode::Mode5, &game_key);
     assert(dec.has_value());
-    assert(*dec == plain);
+    assert(dec->size() == expected_padded_size);
+    assert(std::equal(plain.begin(), plain.end(), dec->begin()));
+    for (std::size_t i = plain.size(); i < dec->size(); ++i) assert((*dec)[i] == 0u);
+
+    // Block-aligned payload (32 bytes): exact byte-for-byte round-trip.
+    std::vector<std::uint8_t> aligned_plain(32u, 0x5Au);
+    std::copy(plain.begin(), plain.end(), aligned_plain.begin());
+    const auto enc_aligned =
+        pw::savedata::encrypt_data(aligned_plain, pw::savedata::CryptMode::Mode5, &game_key, random_seed);
+    const auto dec_aligned = pw::savedata::decrypt_data(enc_aligned, pw::savedata::CryptMode::Mode5, &game_key);
+    assert(dec_aligned.has_value());
+    assert(*dec_aligned == aligned_plain);
 
     const auto tmp = std::filesystem::temp_directory_path() / "pw_savedata_unit_test";
     std::filesystem::remove_all(tmp);
@@ -67,7 +81,7 @@ void test_savedata_crypto_and_store() {
     files.key = game_key;
 
     pw::savedata::SaveContents contents{};
-    contents.data = plain;
+    contents.data = aligned_plain;
     contents.title = "METAL GEAR SOLID PEACE WALKER";
     contents.savedata_title = "MOTHER BASE";
     contents.detail = "Mission 01";
@@ -79,7 +93,7 @@ void test_savedata_crypto_and_store() {
 
     const auto loaded = pw::savedata::load_save(tmp, files);
     assert(loaded.status == pw::savedata::LoadStatus::Ok);
-    assert(loaded.contents.data == plain);
+    assert(loaded.contents.data == aligned_plain);
     assert(loaded.contents.title == contents.title);
 
     assert(pw::savedata::delete_save(tmp, files));
