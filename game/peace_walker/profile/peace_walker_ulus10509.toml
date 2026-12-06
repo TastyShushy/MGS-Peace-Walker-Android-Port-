@@ -1,0 +1,35 @@
+# Metal Gear Solid: Peace Walker (USA PSP Edition - ULUS-10509)
+# Static Recompilation Profile Configuration for PW Native
+#
+# Clean-room profile replacing MHP3rd's NPJB-40001 configuration.
+# Contains zero copyrighted binaries, zero proprietary hashes, and zero MHP3rd overlays.
+
+[game]
+name = "Metal Gear Solid: Peace Walker"
+disc_id = "ULUS-10509"
+psp_disc_id = "ULUS10509"
+save_id = "ULUS10509"
+region = "USA"
+module = "MetalGearSolidPeaceWalker"
+module_version = "1.0"
+# PSP-2000/3000 64 MiB extended user RAM profile
+ram_mb = 64
+load_base = "0x08804000"
+# Populated locally by pw_psp_analyzer when inspecting the user's decrypted ULUS-10509 EBOOT.ELF
+entry = ""
+gp = ""
+
+[input]
+# User-supplied legally dumped ULUS-10509 decrypted ELF and UMD USRDIR data
+executable = "game/peace_walker/local/EBOOT.ELF"
+game_root = "game/peace_walker/local/PSP_GAME/USRDIR"
+
+[output]
+analysis_dir = "build/peace_walker/analysis"
+generated_dir = "game/peace_walker/generated"
+
+[overlays]
+# Peace Walker dynamically loads PSP PRX modules via ModuleMgrForUser rather than
+# MHP3rd's DATA.BIN/MWo3 slot table. Dynamic PRX entry addresses are discovered
+# during user-side analysis of ULUS-10509.
+slots = []

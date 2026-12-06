@@ -1,0 +1,6 @@
+{
+  "name": "PW Native",
+  "description": "Native Android ARM64 NDK foundation, Vulkan/OpenGL ES renderer testbed, GPU capability probe, and ULUS-10509 ISO validator for Metal Gear Solid: Peace Walker.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

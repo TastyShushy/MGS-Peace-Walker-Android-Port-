@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "peace_walker_ulus10509_phase6a",
+  "target_game_id": "ULUS-10509",
+  "target_region": "USA",
+  "target_platform": "PSP_ALLEGREX_32BIT_LE",
+  "legal_notice": "Clean-room analysis profile only. Contains zero proprietary game code, zero Sony keys, zero decrypted binary payloads, and zero copyrighted assets.",
+  "input_policy": {
+    "accept_encrypted_tilde_psp": false,
+    "expected_input_formats": ["ELF32_MIPS_EXEC", "ELF32_PSP_PRX"],
+    "redact_addresses_for_shared_reports": true
+  },
+  "function_discovery": {
+    "discover_from_entry_point": true,
+    "discover_from_direct_calls": true,
+    "discover_from_stack_prologues": true,
+    "discover_from_import_stubs": true,
+    "ignore_get_pc_jal_idiom": true
+  },
+  "control_flow_and_isa": {
+    "detect_jump_table_idioms": true,
+    "flag_delay_slot_hazards": true,
+    "track_vfpu_instructions": true
+  },
+  "dynamic_module_libraries": [
+    "ModuleMgrForUser",
+    "sceUtility",
+    "sceKernelLibrary"
+  ],
+  "manual_hints_schema": {
+    "description": "Users analyzing their own legitimately decrypted ULUS-10509 ELF locally may append entries to manual_hints in a local copy of this profile (never commit proprietary addresses or symbols derived from copyrighted binaries).",
+    "entry_fields": {
+      "address": "Hex string virtual address inside an executable section, e.g. 0x08804000",
+      "name": "Descriptive local symbol name",
+      "category": "One of: function, jump_table, data_island, trampoline",
+      "reason": "Why automated static analysis requires this hint"
+    }
+  },
+  "manual_hints": [],
+  "notes": [
+    "ULUS-10509 ships with an encrypted ~PSP EBOOT.BIN on original media; pw_psp_analyzer rejects ~PSP with exit code 2 until a user-supplied legitimately decrypted ELF/PRX is provided.",
+    "Peace Walker relies heavily on VFPU vector/matrix math, MediaEngine/ATRAC3+ audio modules, and dynamic PRX overlays; watch dynamic_module_libraries and vfpu_mnemonics in generated reports.",
+    "Until an actual legitimately decrypted ULUS-10509 binary is analyzed locally, no subsystem may be marked VERIFIED_AGAINST_ULUS10509."
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "dependency": "psprecomp",
+  "repository": "https://github.com/sp00nznet/psprecomp.git",
+  "pinned_commit": "3fe3fb1",
+  "pinned_commit_subject": "runtime, emitter: WTF from its title screen into a game",
+  "previous_milestone_commit": "14749c1",
+  "previous_milestone_label": "v0.6.0 Open House",
+  "license": "MIT",
+  "tracking_policy": "pinned_commit_only",
+  "clean_room_boundary": "MIT clean-room; no GPL/PPSSPP code, no Sony firmware or KIRK decryption keys",
+  "build_system": "CMake >= 3.16 (C11)",
+  "android_apk_linked": false,
+  "notes": "Evaluated and built on host CI for Phase 6A static recompilation integration. CI resolves and logs full 40-char SHA via git rev-parse HEAD after detached checkout of 3fe3fb1."
+}

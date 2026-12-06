@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">PW Native</string>
+    <string name="app_subtitle">ULUS-10509 Native Android Foundation</string>
+    <string name="nav_home">Command</string>
+    <string name="nav_renderer">Renderer</string>
+    <string name="nav_gamedata">Game Data</string>
+    <string name="nav_settings">Config</string>
+    <string name="nav_diagnostics">Diagnostics</string>
+    <string name="phase_banner_title">PEACE WALKER NATIVE RUNTIME (ULUS-10509)</string>
+    <string name="phase_banner_body">Cooperative PSP kernel, Allegrex/VFPU psprecomp runtime, HLE suite, GE/VRAM Vulkan &amp; OpenGL ES presenter, dynamic AAudio mixer, ADPF pacing, and ULUS-10509 ISO validator are active. Supply a decrypted ULUS-10509 EBOOT.ELF to boot.</string>
+    <string name="legal_notice_title">User-Supplied Game Data Notice</string>
+    <string name="legal_notice_body">No copyrighted game files, firmware, or decryption keys are bundled with this application. You must supply a legally obtained backup of Metal Gear Solid: Peace Walker (USA, ULUS-10509). Files are inspected read-only via Android Storage Access Framework.</string>
+    <string name="cd_app_emblem">PW Native tactical emblem</string>
+    <string name="cd_toggle_overlay">Toggle performance overlay</string>
+    <string name="cd_toggle_fullscreen">Toggle fullscreen landscape mode</string>
+    <string name="cd_select_iso">Select PSP ISO file</string>
+    <string name="cd_select_eboot">Select decrypted EBOOT.ELF file</string>
+    <string name="cd_launch_runtime">Launch Peace Walker runtime</string>
+    <string name="cd_stop_runtime">Stop Peace Walker runtime</string>
+    <string name="cd_refresh_probe">Re-probe GPU capabilities</string>
+    <string name="cd_exit_fullscreen">Exit fullscreen mode</string>
+</resources>
