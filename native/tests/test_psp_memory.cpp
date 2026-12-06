@@ -463,7 +463,8 @@ void testPspRecompHeaderBridgeAndPeaceWalkerProfile() {
 
 void testPspRecompDecoderInterpreterAndUtilities() {
     // 1. Allegrex decoder + bounded interpreter execution via Runtime
-    psprecomp::GuestMemory mem(PeaceWalkerRuntimeProfile::kRamSizeBytes);
+    psprecomp::Runtime rt(PeaceWalkerRuntimeProfile::kRamSizeBytes);
+    auto &mem = rt.memory();
     constexpr uint32_t kEntry = 0x08804000u;
     constexpr uint32_t kReturn = 0x08804100u;
     // addiu $v0, $a0, 7  (0x24820007)
@@ -477,31 +478,35 @@ void testPspRecompDecoderInterpreterAndUtilities() {
     assert(d0.kind == psprecomp::OpcodeKind::Addiu);
     assert(d0.rs == 4u && d0.rt == 2u && d0.immediate == 7);
 
-    psprecomp::Runtime rt(mem);
     auto ctx = createInitialPeaceWalkerContext(kEntry, 0x09FFF000u, 0x08900000u);
-    ctx.set_gpr(4u, 30u);     // $a0 = 30
+    ctx.set_gpr(4u, 30u);      // $a0 = 30
     ctx.set_gpr(31u, kReturn); // $ra = kReturn
     rt.register_function(kReturn, [](psprecomp::Runtime &runtime, psprecomp::AllegrexContext &) {
         runtime.stop("returned_ok");
     }, "test_exit");
 
-    assert(psprecomp::interpret_allegrex(rt, ctx, 64u));
+    assert(psprecomp::interpret_allegrex(rt, ctx, 64u) == psprecomp::InterpreterExit::Dispatch);
     assert(ctx.pc == kReturn);
     assert(ctx.gpr[2] == 42u); // 30 + 7 + 5
 
     // 2. SHA-256 NIST standard vector ("abc")
     const std::array<uint8_t, 3> abc = {'a', 'b', 'c'};
-    assert(psprecomp::sha256_bytes(abc.data(), abc.size()) ==
+    assert(psprecomp::sha256_bytes(std::span<const uint8_t>(abc)) ==
            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 
-    // 3. Raw DEFLATE stored block ("PW")
+    // 3. Raw DEFLATE stored block ("PW") directly in guest memory
     const std::array<uint8_t, 7> rawDeflate = {0x01u, 0x02u, 0x00u, 0xFDu, 0xFFu, 'P', 'W'};
-    const auto inflated = psprecomp::inflate_raw_deflate(rawDeflate.data(), rawDeflate.size());
-    assert(inflated.size() == 2u && inflated[0] == 'P' && inflated[1] == 'W');
+    constexpr uint32_t kDeflateIn = 0x08820000u;
+    constexpr uint32_t kDeflateOut = 0x08820100u;
+    mem.copy_in(kDeflateIn, rawDeflate);
+    const auto inflated = psprecomp::inflate_raw_deflate(mem, kDeflateOut, 16u, kDeflateIn);
+    assert(inflated.status == psprecomp::RawDeflateStatus::Ok);
+    assert(inflated.output_size == 2u);
+    assert(mem.load8(kDeflateOut + 0u) == 'P' && mem.load8(kDeflateOut + 1u) == 'W');
 
-    // 4. NID registry CSV parsing
+    // 4. NID registry lookup
     psprecomp::NidRegistry nids;
-    nids.load_csv_text("library,nid,name\nThreadManForUser,0x446D8DE6,sceKernelCreateThread\n");
+    nids.add("ThreadManForUser", 0x446D8DE6u, "sceKernelCreateThread");
     const auto resolved = nids.resolve("ThreadManForUser", 0x446D8DE6u);
     assert(resolved.has_value() && *resolved == "sceKernelCreateThread");
 
