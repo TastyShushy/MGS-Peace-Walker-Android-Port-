@@ -156,10 +156,11 @@ else()
     target_compile_options(pw_psp_hle_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME pw_psp_hle_unit_tests COMMAND pw_psp_hle_tests)
 
+    find_package(Threads REQUIRED)
     add_executable(pw_psp_kernel_tests
         tests/test_psp_kernel.cpp
     )
-    target_link_libraries(pw_psp_kernel_tests PRIVATE pw_core)
+    target_link_libraries(pw_psp_kernel_tests PRIVATE pw_core Threads::Threads)
     target_compile_options(pw_psp_kernel_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME pw_psp_kernel_unit_tests COMMAND pw_psp_kernel_tests)
 endif()

@@ -163,7 +163,7 @@ bool OpenGLESBackend::probeCapabilities(GpuCapabilities& outCaps) {
     EGLConfig cfg = nullptr;
     EGLint numConfigs = 0;
     if (!eglChooseConfig(dpy, configAttribs, &cfg, 1, &numConfigs) || numConfigs < 1) {
-        eglTerminate(dpy);
+        eglReleaseThread();
         outCaps.glesSupported = false;
         return false;
     }
@@ -189,7 +189,8 @@ bool OpenGLESBackend::probeCapabilities(GpuCapabilities& outCaps) {
 
     if (ctx != EGL_NO_CONTEXT) eglDestroyContext(dpy, ctx);
     if (pbuf != EGL_NO_SURFACE) eglDestroySurface(dpy, pbuf);
-    eglTerminate(dpy);
+    // Never call eglTerminate(EGL_DEFAULT_DISPLAY) on Android: it is shared with HWUI/Compose.
+    eglReleaseThread();
     return ok;
 }
 
@@ -304,8 +305,18 @@ bool OpenGLESBackend::initialize(ANativeWindow* window, int32_t width, int32_t h
         EGL_NONE
     };
 
+    const EGLint fallbackAttribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_NONE
+    };
+
     EGLint numConfigs = 0;
-    if (!eglChooseConfig(display_, attribs, &config_, 1, &numConfigs) || numConfigs < 1) {
+    if ((!eglChooseConfig(display_, attribs, &config_, 1, &numConfigs) || numConfigs < 1) &&
+        (!eglChooseConfig(display_, fallbackAttribs, &config_, 1, &numConfigs) || numConfigs < 1)) {
         lastError_ = "eglChooseConfig failed for OpenGL ES";
         shutdown();
         return false;
@@ -505,20 +516,21 @@ void OpenGLESBackend::shutdown() {
     initialized_ = false;
     if (display_ != EGL_NO_DISPLAY) {
         if (context_ != EGL_NO_CONTEXT && surface_ != EGL_NO_SURFACE) {
-            eglMakeCurrent(display_, surface_, surface_, context_);
-            if (program_ != 0) {
-                glDeleteProgram(program_);
-                program_ = 0;
-            }
-            if (blitProgram_ != 0) {
-                glDeleteProgram(blitProgram_);
-                blitProgram_ = 0;
-            }
-            if (fbTexture_ != 0) {
-                glDeleteTextures(1, &fbTexture_);
-                fbTexture_ = 0;
-                fbTexWidth_ = 0;
-                fbTexHeight_ = 0;
+            if (eglMakeCurrent(display_, surface_, surface_, context_)) {
+                if (program_ != 0) {
+                    glDeleteProgram(program_);
+                    program_ = 0;
+                }
+                if (blitProgram_ != 0) {
+                    glDeleteProgram(blitProgram_);
+                    blitProgram_ = 0;
+                }
+                if (fbTexture_ != 0) {
+                    glDeleteTextures(1, &fbTexture_);
+                    fbTexture_ = 0;
+                    fbTexWidth_ = 0;
+                    fbTexHeight_ = 0;
+                }
             }
         }
         eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -530,7 +542,8 @@ void OpenGLESBackend::shutdown() {
             eglDestroySurface(display_, surface_);
             surface_ = EGL_NO_SURFACE;
         }
-        eglTerminate(display_);
+        // Never call eglTerminate(EGL_DEFAULT_DISPLAY) on Android: it is shared with HWUI/Compose.
+        eglReleaseThread();
         display_ = EGL_NO_DISPLAY;
     }
 }

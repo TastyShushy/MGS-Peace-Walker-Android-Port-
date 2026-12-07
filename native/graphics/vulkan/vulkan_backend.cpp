@@ -3,10 +3,14 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <sstream>
 
 #define PW_LOG_TAG "PW_Vulkan"
@@ -26,37 +30,114 @@ template <typename T>
 T loadDeviceProc(PFN_vkGetDeviceProcAddr loader, VkDevice device, const char* name) {
     return reinterpret_cast<T>(loader(device, name));
 }
+
+std::string getSystemPropertyLower(const char* name) {
+    char buf[PROP_VALUE_MAX] = {};
+    const int len = __system_property_get(name, buf);
+    if (len <= 0) {
+        return {};
+    }
+    std::string value(buf, static_cast<size_t>(len));
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return value;
+}
+
+bool hasDrmRenderNode() {
+    static constexpr const char* kNodes[] = {
+        "/dev/dri/renderD128",
+        "/dev/dri/renderD129",
+        "/dev/dri/renderD130",
+        "/dev/dri/renderD131"
+    };
+    for (const char* path : kNodes) {
+        if (access(path, F_OK) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isEmulatorMissingDrmRenderNode(std::string& outReason) {
+    const std::string kernelQemu = getSystemPropertyLower("ro.kernel.qemu");
+    const std::string bootQemu = getSystemPropertyLower("ro.boot.qemu");
+    const std::string hw = getSystemPropertyLower("ro.hardware");
+    const std::string vkHw = getSystemPropertyLower("ro.hardware.vulkan");
+
+    const bool isEmulatorEnv =
+        (kernelQemu == "1") ||
+        (bootQemu == "1") ||
+        (hw.find("ranchu") != std::string::npos) ||
+        (hw.find("goldfish") != std::string::npos) ||
+        (hw.find("cutf") != std::string::npos) ||
+        (hw.find("vsoc") != std::string::npos) ||
+        (vkHw.find("ranchu") != std::string::npos) ||
+        (vkHw.find("goldfish") != std::string::npos) ||
+        (vkHw.find("gfxstream") != std::string::npos) ||
+        (vkHw.find("virtio") != std::string::npos);
+
+    if (isEmulatorEnv && !hasDrmRenderNode()) {
+        outReason = "Emulator DRM render node (/dev/dri/renderD128) unavailable; skipping Vulkan ICD in favor of OpenGL ES";
+        return true;
+    }
+    return false;
+}
+
+// Keep libvulkan.so loaded for process lifetime on Android; calling dlclose() on
+// Android's Vulkan loader / vendor ICDs can corrupt driver state or re-trigger ICD probes.
+PFN_vkGetInstanceProcAddr acquireProcessVulkanProcAddr(std::string& outError) {
+    static std::mutex sMutex;
+    static void* sLib = nullptr;
+    static PFN_vkGetInstanceProcAddr sProc = nullptr;
+    static bool sAttempted = false;
+
+    std::lock_guard<std::mutex> lock(sMutex);
+    if (sAttempted) {
+        if (!sProc) {
+            outError = "libvulkan.so unavailable on device";
+        }
+        return sProc;
+    }
+    sAttempted = true;
+
+    sLib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!sLib) {
+        sLib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!sLib) {
+        outError = "libvulkan.so not present on device";
+        return nullptr;
+    }
+
+    sProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(sLib, "vkGetInstanceProcAddr"));
+    if (!sProc) {
+        outError = "vkGetInstanceProcAddr symbol missing in libvulkan.so";
+        return nullptr;
+    }
+    return sProc;
+}
 } // namespace
 
 VulkanBackend::VulkanBackend() = default;
 
 VulkanBackend::~VulkanBackend() {
     shutdown();
-    if (vulkanLib_ != nullptr) {
-        dlclose(vulkanLib_);
-        vulkanLib_ = nullptr;
-    }
 }
 
 bool VulkanBackend::loadVulkanLibrary() {
-    if (vulkanLib_ != nullptr && vkGetInstanceProcAddr_ != nullptr) {
+    if (vkGetInstanceProcAddr_ != nullptr && vkCreateInstance_ != nullptr) {
         return true;
     }
 
-    vulkanLib_ = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!vulkanLib_) {
-        vulkanLib_ = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    }
-    if (!vulkanLib_) {
-        lastError_ = "libvulkan.so not present on device";
+    std::string guardReason;
+    if (isEmulatorMissingDrmRenderNode(guardReason)) {
+        lastError_ = guardReason;
         return false;
     }
 
-    vkGetInstanceProcAddr_ = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
-        dlsym(vulkanLib_, "vkGetInstanceProcAddr")
-    );
+    vkGetInstanceProcAddr_ = acquireProcessVulkanProcAddr(lastError_);
     if (!vkGetInstanceProcAddr_) {
-        lastError_ = "vkGetInstanceProcAddr symbol missing in libvulkan.so";
         return false;
     }
 
@@ -74,7 +155,7 @@ bool VulkanBackend::loadVulkanLibrary() {
     return true;
 }
 
-bool VulkanBackend::createInstance() {
+bool VulkanBackend::createInstance(bool enableSurfaceExtensions) {
     if (instance_ != VK_NULL_HANDLE) {
         return true;
     }
@@ -105,8 +186,13 @@ bool VulkanBackend::createInstance() {
     VkInstanceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     createInfo.pApplicationInfo = &appInfo;
-    createInfo.enabledExtensionCount = 2;
-    createInfo.ppEnabledExtensionNames = extensions;
+    if (enableSurfaceExtensions) {
+        createInfo.enabledExtensionCount = 2;
+        createInfo.ppEnabledExtensionNames = extensions;
+    } else {
+        createInfo.enabledExtensionCount = 0;
+        createInfo.ppEnabledExtensionNames = nullptr;
+    }
 
     VkResult res = vkCreateInstance_(&createInfo, nullptr, &instance_);
     if (res != VK_SUCCESS) {
@@ -129,15 +215,17 @@ bool VulkanBackend::createInstance() {
     vkCreateDevice_ = loadInstanceProc<PFN_vkCreateDevice>(vkGetInstanceProcAddr_, instance_, "vkCreateDevice");
     vkGetDeviceProcAddr_ = loadInstanceProc<PFN_vkGetDeviceProcAddr>(vkGetInstanceProcAddr_, instance_, "vkGetDeviceProcAddr");
 
-    vkCreateAndroidSurfaceKHR_ = loadInstanceProc<PFN_vkCreateAndroidSurfaceKHR>(vkGetInstanceProcAddr_, instance_, "vkCreateAndroidSurfaceKHR");
-    vkDestroySurfaceKHR_ = loadInstanceProc<PFN_vkDestroySurfaceKHR>(vkGetInstanceProcAddr_, instance_, "vkDestroySurfaceKHR");
-    vkGetPhysicalDeviceSurfaceSupportKHR_ = loadInstanceProc<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceSurfaceSupportKHR");
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ = loadInstanceProc<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
-    vkGetPhysicalDeviceSurfaceFormatsKHR_ = loadInstanceProc<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceSurfaceFormatsKHR");
-    vkGetPhysicalDeviceSurfacePresentModesKHR_ = loadInstanceProc<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+    if (enableSurfaceExtensions) {
+        vkCreateAndroidSurfaceKHR_ = loadInstanceProc<PFN_vkCreateAndroidSurfaceKHR>(vkGetInstanceProcAddr_, instance_, "vkCreateAndroidSurfaceKHR");
+        vkDestroySurfaceKHR_ = loadInstanceProc<PFN_vkDestroySurfaceKHR>(vkGetInstanceProcAddr_, instance_, "vkDestroySurfaceKHR");
+        vkGetPhysicalDeviceSurfaceSupportKHR_ = loadInstanceProc<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceSurfaceSupportKHR");
+        vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ = loadInstanceProc<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        vkGetPhysicalDeviceSurfaceFormatsKHR_ = loadInstanceProc<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        vkGetPhysicalDeviceSurfacePresentModesKHR_ = loadInstanceProc<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+    }
 
     if (!vkEnumeratePhysicalDevices_ || !vkGetPhysicalDeviceProperties_ || !vkCreateDevice_ ||
-        !vkCreateAndroidSurfaceKHR_ || !vkGetDeviceProcAddr_) {
+        !vkGetDeviceProcAddr_ || (enableSurfaceExtensions && !vkCreateAndroidSurfaceKHR_)) {
         lastError_ = "Required Vulkan instance functions missing";
         return false;
     }
@@ -273,7 +361,7 @@ bool VulkanBackend::probeCapabilities(GpuCapabilities& outCaps) {
     }
 
     const bool hadInstance = (instance_ != VK_NULL_HANDLE);
-    if (!hadInstance && !createInstance()) {
+    if (!hadInstance && !createInstance(/*enableSurfaceExtensions=*/false)) {
         outCaps.vulkanSupported = false;
         return false;
     }
@@ -596,7 +684,7 @@ bool VulkanBackend::initialize(ANativeWindow* window, int32_t width, int32_t hei
         return false;
     }
 
-    if (!loadVulkanLibrary() || !createInstance()) {
+    if (!loadVulkanLibrary() || !createInstance(/*enableSurfaceExtensions=*/true)) {
         return false;
     }
 

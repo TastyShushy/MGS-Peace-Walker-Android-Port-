@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -16,6 +17,10 @@
 
 namespace pw::gpu {
 struct DrawCall;
+}
+
+namespace pw::kernel {
+class IsoImage;
 }
 
 namespace pw::hle {
@@ -153,6 +158,8 @@ void register_threadman(HleRegistrar &hle);
 void register_sysmem_kernel(HleRegistrar &hle);
 void register_io(
     HleRegistrar &hle, const std::filesystem::path &disc_image, const std::filesystem::path &memory_stick);
+void register_io(
+    HleRegistrar &hle, std::shared_ptr<pw::kernel::IsoImage> disc_iso, const std::filesystem::path &memory_stick);
 void register_media(HleRegistrar &hle);
 void register_savedata(HleRegistrar &hle, const std::filesystem::path &memory_stick);
 void register_mpeg(HleRegistrar &hle);

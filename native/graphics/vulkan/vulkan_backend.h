@@ -38,7 +38,7 @@ public:
 
 private:
     bool loadVulkanLibrary();
-    bool createInstance();
+    bool createInstance(bool enableSurfaceExtensions);
     bool pickPhysicalDevice(bool requireSurfaceSupport);
     void populateCapabilities(VkPhysicalDevice physDevice, GpuCapabilities& outCaps);
     bool createLogicalDevice();
@@ -49,7 +49,6 @@ private:
     void destroyStagingResources();
     uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const;
 
-    void* vulkanLib_ = nullptr;
     ANativeWindow* window_ = nullptr;
     GpuCapabilities capabilities_{};
     std::string lastError_;

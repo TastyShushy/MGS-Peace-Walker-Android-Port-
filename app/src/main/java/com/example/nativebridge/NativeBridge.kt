@@ -28,7 +28,7 @@ object NativeBridge {
 
     private external fun nativeInitEngine(): Long
     private external fun nativeDestroyEngine(handle: Long)
-    private external fun nativeProbeGpuCapabilities(handle: Long): String
+    private external fun nativeProbeGpuCapabilities(handle: Long, allowVulkanProbe: Boolean): String
     private external fun nativeAttachSurface(
         handle: Long,
         surface: Surface,
@@ -55,10 +55,13 @@ object NativeBridge {
 
     private external fun nativeStartRuntimeSession(
         handle: Long,
+        discFd: Int,
+        discDisplayName: String,
         discPath: String,
         ebootPath: String,
         memoryStickDir: String,
-        nidsCsvPath: String
+        nidsCsvPath: String,
+        cacheDir: String
     ): Boolean
 
     private external fun nativeStopRuntimeSession(handle: Long)
@@ -80,14 +83,14 @@ object NativeBridge {
         if (isLoaded && handle != 0L) nativeDestroyEngine(handle)
     }
 
-    fun probeGpuCapabilities(handle: Long): GpuCapabilitiesModel {
+    fun probeGpuCapabilities(handle: Long, allowVulkanProbe: Boolean = true): GpuCapabilitiesModel {
         if (!isLoaded || handle == 0L) {
             return GpuCapabilitiesModel(
                 nativeLoaded = false,
                 nativeError = loadError ?: "Native engine unavailable"
             )
         }
-        val raw = nativeProbeGpuCapabilities(handle)
+        val raw = nativeProbeGpuCapabilities(handle, allowVulkanProbe)
         return runCatching {
             val json = JSONObject(raw)
             val extArr = json.optJSONArray("vulkanExtensions") ?: JSONArray()
@@ -167,13 +170,25 @@ object NativeBridge {
 
     fun startRuntimeSession(
         handle: Long,
-        discPath: String,
-        ebootPath: String,
-        memoryStickDir: String,
-        nidsCsvPath: String
+        discFd: Int = -1,
+        discDisplayName: String = "",
+        discPath: String = "",
+        ebootPath: String = "",
+        memoryStickDir: String = "",
+        nidsCsvPath: String = "",
+        cacheDir: String = ""
     ): Boolean {
         if (!isLoaded || handle == 0L) return false
-        return nativeStartRuntimeSession(handle, discPath, ebootPath, memoryStickDir, nidsCsvPath)
+        return nativeStartRuntimeSession(
+            handle,
+            discFd,
+            discDisplayName,
+            discPath,
+            ebootPath,
+            memoryStickDir,
+            nidsCsvPath,
+            cacheDir
+        )
     }
 
     fun stopRuntimeSession(handle: Long) {

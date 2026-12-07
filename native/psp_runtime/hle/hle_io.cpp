@@ -49,7 +49,7 @@ struct OpenFile {
 };
 
 struct IoState {
-    std::unique_ptr<IsoImage> disc;
+    std::shared_ptr<IsoImage> disc;
     std::filesystem::path memory_stick;
     std::map<std::uint32_t, OpenFile> files;
     std::uint32_t next_fd{3u};
@@ -231,8 +231,17 @@ std::size_t read_open_file(std::uint32_t fd, std::uint64_t offset, std::uint8_t 
 
 void register_io(
     HleRegistrar &hle, const std::filesystem::path &disc_image, const std::filesystem::path &memory_stick) {
+    std::shared_ptr<IsoImage> disc_iso;
+    if (!disc_image.empty()) {
+        disc_iso = std::make_shared<IsoImage>(disc_image);
+    }
+    register_io(hle, std::move(disc_iso), memory_stick);
+}
+
+void register_io(
+    HleRegistrar &hle, std::shared_ptr<IsoImage> disc_iso, const std::filesystem::path &memory_stick) {
     reset_io_state();
-    if (!disc_image.empty()) io().disc = std::make_unique<IsoImage>(disc_image);
+    io().disc = std::move(disc_iso);
     io().memory_stick = memory_stick;
 
     hle.add("IoFileMgrForUser", "sceIoOpen", [](Runtime &rt, AllegrexContext &ctx) {

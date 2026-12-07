@@ -39,11 +39,14 @@ NativeEngine::~NativeEngine() {
     detachSurface();
 }
 
-GpuCapabilities NativeEngine::probeGpuCapabilities() {
+GpuCapabilities NativeEngine::probeGpuCapabilities(bool allowVulkanProbe) {
     GpuCapabilities caps{};
 
-    VulkanBackend vkProbe;
-    const bool vkOk = vkProbe.probeCapabilities(caps);
+    bool vkOk = false;
+    if (allowVulkanProbe) {
+        VulkanBackend vkProbe;
+        vkOk = vkProbe.probeCapabilities(caps);
+    }
 
     OpenGLESBackend glProbe;
     glProbe.probeCapabilities(caps);
@@ -124,12 +127,23 @@ GpuCapabilities NativeEngine::getLastCapabilities() const {
 }
 
 bool NativeEngine::startPeaceWalkerSession(
+    int discFd,
+    const std::string& discDisplayName,
     const std::string& discImagePath,
     const std::string& ebootElfPath,
     const std::string& memoryStickDir,
-    const std::string& nidsCsvPath
+    const std::string& nidsCsvPath,
+    const std::string& cacheDir
 ) {
-    return runtimeSession_.start(discImagePath, ebootElfPath, memoryStickDir, nidsCsvPath);
+    return runtimeSession_.start(
+        discFd,
+        discDisplayName,
+        discImagePath,
+        ebootElfPath,
+        memoryStickDir,
+        nidsCsvPath,
+        cacheDir
+    );
 }
 
 void NativeEngine::stopPeaceWalkerSession() {
@@ -169,7 +183,16 @@ void NativeEngine::renderLoop(
     std::unique_ptr<IGraphicsBackend> backend;
     std::string initNote;
 
-    if (requestedBackend == GraphicsBackendType::Auto || requestedBackend == GraphicsBackendType::Vulkan) {
+    bool skipAutoVulkan = false;
+    if (requestedBackend == GraphicsBackendType::Auto) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (capabilities_.glesSupported && !capabilities_.vulkanSupported) {
+            skipAutoVulkan = true;
+        }
+    }
+
+    if ((requestedBackend == GraphicsBackendType::Auto && !skipAutoVulkan) ||
+        requestedBackend == GraphicsBackendType::Vulkan) {
         auto vk = std::make_unique<VulkanBackend>();
         if (vk->initialize(window, initialWidth, initialHeight)) {
             backend = std::move(vk);
@@ -189,13 +212,15 @@ void NativeEngine::renderLoop(
                 initNote = "Forced Vulkan failed: " + vkErr;
             }
         }
-    } else if (requestedBackend == GraphicsBackendType::OpenGLES) {
+    } else if (requestedBackend == GraphicsBackendType::OpenGLES || skipAutoVulkan) {
         auto gl = std::make_unique<OpenGLESBackend>();
         if (gl->initialize(window, initialWidth, initialHeight)) {
             backend = std::move(gl);
-            initNote = "OpenGL ES active (user selected)";
+            initNote = skipAutoVulkan
+                ? "OpenGL ES active (auto fallback — Vulkan hardware unavailable)"
+                : "OpenGL ES active (user selected)";
         } else {
-            initNote = "Forced OpenGL ES failed: " + gl->getLastError();
+            initNote = "OpenGL ES init failed: " + gl->getLastError();
         }
     }
 

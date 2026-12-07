@@ -58,15 +58,22 @@ public:
     PeaceWalkerRuntimeSession &operator=(const PeaceWalkerRuntimeSession &) = delete;
 
     // Starts the Peace Walker runtime session on a background cooperative-kernel thread.
-    // discImagePath: path to the user-supplied ULUS-10509 .iso (optional if ebootElfPath is set)
-    // ebootElfPath:  optional path to a decrypted EBOOT.ELF (if empty, reads PSP_GAME/SYSDIR/EBOOT.BIN from ISO)
-    // memoryStickDir: writable directory for ms0/PSP/SAVEDATA/
-    // nidsCsvPath:   optional path to nids.csv extracted from APK assets
+    // discFd:          POSIX file descriptor for the user-supplied ULUS-10509 .iso (-1 if none);
+    //                  duplicated natively via fcntl(F_DUPFD_CLOEXEC) and read with pread().
+    // discDisplayName: human-readable ISO filename for diagnostics.
+    // discImagePath:   optional direct filesystem path fallback (used only when discFd < 0).
+    // ebootElfPath:    optional path to a decrypted EBOOT.ELF (if empty, reads PSP_GAME/SYSDIR/EBOOT.BIN from ISO).
+    // memoryStickDir:  writable directory for ms0/PSP/SAVEDATA/.
+    // nidsCsvPath:     optional path to nids.csv extracted from APK assets.
+    // cacheDir:        writable directory for disk-backed fallback if discFd is non-seekable.
     bool start(
+        int discFd,
+        const std::string &discDisplayName,
         const std::string &discImagePath,
         const std::string &ebootElfPath,
         const std::string &memoryStickDir,
-        const std::string &nidsCsvPath);
+        const std::string &nidsCsvPath,
+        const std::string &cacheDir = {});
 
     void stop();
 

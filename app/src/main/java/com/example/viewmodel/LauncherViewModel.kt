@@ -1,6 +1,8 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
@@ -62,6 +64,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     private var currentSurface: Surface? = null
     private var currentSurfaceWidth: Int = 0
     private var currentSurfaceHeight: Int = 0
+    private val isoFdLock = Any()
     private var activeIsoPfd: ParcelFileDescriptor? = null
     private var extractedNidsPath: String = ""
 
@@ -96,8 +99,12 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshHardwareProbe() {
         viewModelScope.launch(Dispatchers.Default) {
-            val deviceInfo = DeviceSystemProbe.collect(getApplication())
-            val gpuCaps = NativeBridge.probeGpuCapabilities(nativeHandle)
+            val app = getApplication<Application>()
+            val deviceInfo = DeviceSystemProbe.collect(app)
+            val hasVulkanFeature = app.packageManager.hasSystemFeature(
+                PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL
+            )
+            val gpuCaps = NativeBridge.probeGpuCapabilities(nativeHandle, hasVulkanFeature)
             val compatTable = NativeBridge.getPspCompatibilityTable()
             val runtimeStatus = NativeBridge.getRuntimeStatus(nativeHandle)
             _uiState.update {
@@ -226,8 +233,15 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
     fun inspectIsoUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            runCatching {
+                app.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
             _uiState.update { it.copy(isInspectingIso = true, selectedIsoUri = uri) }
-            val result = PspIsoInspector.inspectUri(getApplication(), uri)
+            val result = PspIsoInspector.inspectUri(app, uri)
             _uiState.update { it.copy(isoResult = result, isInspectingIso = false) }
         }
     }
@@ -293,20 +307,42 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
             NativeBridge.stopRuntimeSession(nativeHandle)
             closeIsoDescriptor()
 
-            var discPath = ""
+            var discFd = -1
+            var discDisplayName = ""
             if (isoUri != null) {
-                val pfd = runCatching {
+                discDisplayName = state.isoResult?.fileName?.takeIf { it.isNotBlank() }
+                    ?: resolveDisplayName(app, isoUri)
+                    ?: "ULUS-10509.iso"
+                val openResult = runCatching {
                     app.contentResolver.openFileDescriptor(isoUri, "r")
-                }.getOrNull()
-                if (pfd != null) {
-                    activeIsoPfd = pfd
-                    discPath = "/proc/self/fd/${pfd.fd}"
                 }
+                val pfd = openResult.getOrNull()
+                if (pfd == null) {
+                    val detail = openResult.exceptionOrNull()?.message
+                        ?: "ContentResolver returned a null file descriptor"
+                    _uiState.update {
+                        it.copy(
+                            runtimeStatus = it.runtimeStatus.copy(
+                                state = "ERROR",
+                                audioActive = false,
+                                statusMessage = "Failed to acquire ISO descriptor ($discDisplayName): $detail"
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                // Keep the original ParcelFileDescriptor alive for the complete runtime session;
+                // native code duplicates it via fcntl(F_DUPFD_CLOEXEC) and reads via pread().
+                synchronized(isoFdLock) {
+                    activeIsoPfd = pfd
+                }
+                discFd = pfd.fd
             }
 
             val ms0Dir = File(app.filesDir, "ms0").apply {
                 File(this, "PSP/SAVEDATA").mkdirs()
             }
+            val isoCacheDir = File(app.cacheDir, "iso_cache").apply { mkdirs() }
 
             if (extractedNidsPath.isEmpty()) {
                 val candidate = File(app.filesDir, "runtime/nids.csv")
@@ -317,10 +353,13 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
             val started = NativeBridge.startRuntimeSession(
                 handle = nativeHandle,
-                discPath = discPath,
+                discFd = discFd,
+                discDisplayName = discDisplayName,
+                discPath = "",
                 ebootPath = ebootPath,
                 memoryStickDir = ms0Dir.absolutePath,
-                nidsCsvPath = extractedNidsPath
+                nidsCsvPath = extractedNidsPath,
+                cacheDir = isoCacheDir.absolutePath
             )
             val status = NativeBridge.getRuntimeStatus(nativeHandle)
             _uiState.update { it.copy(runtimeStatus = status) }
@@ -361,6 +400,8 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                 val status = NativeBridge.getRuntimeStatus(nativeHandle)
                 _uiState.update { it.copy(runtimeStatus = status) }
                 if (!status.isRunning) {
+                    NativeBridge.stopRuntimeSession(nativeHandle)
+                    closeIsoDescriptor()
                     break
                 }
                 delay(250L)
@@ -369,8 +410,12 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun closeIsoDescriptor() {
-        runCatching { activeIsoPfd?.close() }
-        activeIsoPfd = null
+        val pfdToClose = synchronized(isoFdLock) {
+            val current = activeIsoPfd
+            activeIsoPfd = null
+            current
+        }
+        runCatching { pfdToClose?.close() }
     }
 
     private fun resolveDisplayName(app: Application, uri: Uri): String? {

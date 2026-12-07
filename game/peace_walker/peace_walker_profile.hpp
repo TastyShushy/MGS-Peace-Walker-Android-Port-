@@ -7,6 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+
+namespace pw::kernel {
+class IsoImage;
+}
 
 namespace pw::profile {
 
@@ -17,6 +22,7 @@ inline constexpr const char *kTitleName = "Metal Gear Solid: Peace Walker (USA)"
 
 struct ProfilePaths {
     std::filesystem::path disc_image;
+    std::shared_ptr<pw::kernel::IsoImage> disc_iso;
     std::filesystem::path memory_stick;
 };
 

@@ -93,7 +93,11 @@ ProfileInstallSummary install_peace_walker_profile(
     pw::hle::register_threadman(hle);
     pw::hle::register_sysmem_kernel(hle);
     pw::hle::register_system_sync(hle);
-    pw::hle::register_io(hle, paths.disc_image, memory_stick);
+    if (paths.disc_iso) {
+        pw::hle::register_io(hle, paths.disc_iso, memory_stick);
+    } else {
+        pw::hle::register_io(hle, paths.disc_image, memory_stick);
+    }
     pw::hle::register_media(hle);
     pw::hle::register_atrac(hle, true);
     pw::hle::register_mpeg(hle);

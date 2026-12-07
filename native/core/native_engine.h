@@ -20,7 +20,7 @@ public:
     NativeEngine();
     ~NativeEngine();
 
-    GpuCapabilities probeGpuCapabilities();
+    GpuCapabilities probeGpuCapabilities(bool allowVulkanProbe = true);
     bool attachSurface(
         ANativeWindow* window,
         int32_t width,
@@ -35,10 +35,13 @@ public:
     GpuCapabilities getLastCapabilities() const;
 
     bool startPeaceWalkerSession(
+        int discFd,
+        const std::string& discDisplayName,
         const std::string& discImagePath,
         const std::string& ebootElfPath,
         const std::string& memoryStickDir,
-        const std::string& nidsCsvPath
+        const std::string& nidsCsvPath,
+        const std::string& cacheDir
     );
     void stopPeaceWalkerSession();
     void setControllerInput(

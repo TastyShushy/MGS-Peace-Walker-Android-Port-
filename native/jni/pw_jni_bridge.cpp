@@ -49,13 +49,18 @@ Java_com_example_nativebridge_NativeBridge_nativeDestroyEngine(JNIEnv*, jobject,
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_nativebridge_NativeBridge_nativeProbeGpuCapabilities(JNIEnv* env, jobject, jlong handle) {
+Java_com_example_nativebridge_NativeBridge_nativeProbeGpuCapabilities(
+    JNIEnv* env,
+    jobject,
+    jlong handle,
+    jboolean allowVulkanProbe
+) {
     auto* engine = fromHandle(handle);
     if (!engine) {
         return env->NewStringUTF("{}");
     }
 
-    const pw::GpuCapabilities caps = engine->probeGpuCapabilities();
+    const pw::GpuCapabilities caps = engine->probeGpuCapabilities(allowVulkanProbe == JNI_TRUE);
     std::ostringstream js;
     js << "{"
        << "\"vendor\":\"" << escapeJson(pw::gpuVendorToString(caps.vendor)) << "\","
@@ -219,10 +224,13 @@ Java_com_example_nativebridge_NativeBridge_nativeStartRuntimeSession(
     JNIEnv* env,
     jobject,
     jlong handle,
+    jint discFd,
+    jstring discDisplayName,
     jstring discPath,
     jstring ebootPath,
     jstring memoryStickDir,
-    jstring nidsCsvPath
+    jstring nidsCsvPath,
+    jstring cacheDir
 ) {
     auto* engine = fromHandle(handle);
     if (!engine) return JNI_FALSE;
@@ -237,10 +245,13 @@ Java_com_example_nativebridge_NativeBridge_nativeStartRuntimeSession(
     };
 
     const bool ok = engine->startPeaceWalkerSession(
+        static_cast<int>(discFd),
+        toStdString(discDisplayName),
         toStdString(discPath),
         toStdString(ebootPath),
         toStdString(memoryStickDir),
-        toStdString(nidsCsvPath)
+        toStdString(nidsCsvPath),
+        toStdString(cacheDir)
     );
     return ok ? JNI_TRUE : JNI_FALSE;
 }

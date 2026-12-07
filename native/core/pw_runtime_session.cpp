@@ -78,10 +78,13 @@ void PeaceWalkerRuntimeSession::clearFramebuffer() {
 }
 
 bool PeaceWalkerRuntimeSession::start(
+    int discFd,
+    const std::string &discDisplayName,
     const std::string &discImagePath,
     const std::string &ebootElfPath,
     const std::string &memoryStickDir,
-    const std::string &nidsCsvPath) {
+    const std::string &nidsCsvPath,
+    const std::string &cacheDir) {
     stop();
     clearFramebuffer();
     geDrawCalls_.store(0u);
@@ -90,6 +93,10 @@ bool PeaceWalkerRuntimeSession::start(
 
     auto fail = [this](const std::string &reason) -> bool {
         PW_RT_LOGW("PeaceWalkerRuntimeSession start failed: %s", reason.c_str());
+        pw::hle::reset_io_state();
+        pw::hle::reset_kernel_hooks();
+        pw::kernel::kernel().reset();
+        runtime_.reset();
         std::lock_guard<std::mutex> lock(statusMutex_);
         status_.state = RuntimeSessionState::Error;
         status_.hasCompiledCorpus = hasCompiledPeaceWalkerCorpus();
@@ -98,11 +105,30 @@ bool PeaceWalkerRuntimeSession::start(
         return false;
     };
 
-    if (discImagePath.empty() && ebootElfPath.empty()) {
+    if (discFd < 0 && discImagePath.empty() && ebootElfPath.empty()) {
         return fail("Select a user-supplied Peace Walker ULUS-10509 ISO or decrypted EBOOT.ELF first.");
     }
 
     try {
+        std::shared_ptr<pw::kernel::IsoImage> discIso;
+        if (discFd >= 0) {
+            const std::filesystem::path cachePath =
+                cacheDir.empty() ? std::filesystem::path{} : std::filesystem::path(cacheDir);
+            discIso = pw::kernel::IsoImage::from_fd(discFd, discDisplayName, cachePath);
+            PW_RT_LOGI(
+                "Opened ISO via duplicated fd=%d (%s, %llu bytes%s)",
+                discIso->native_fd(),
+                discIso->display_name().c_str(),
+                static_cast<unsigned long long>(discIso->size_bytes()),
+                discIso->backed_by_cache() ? ", disk-cached" : ", direct pread");
+        } else if (!discImagePath.empty()) {
+            const std::filesystem::path isoPath(discImagePath);
+            if (!std::filesystem::exists(isoPath)) {
+                return fail("ISO image not found: " + discImagePath);
+            }
+            discIso = std::make_shared<pw::kernel::IsoImage>(isoPath);
+        }
+
         std::unique_ptr<psprecomp::Elf32Image> elf;
         if (!ebootElfPath.empty()) {
             const std::filesystem::path elfPath(ebootElfPath);
@@ -111,28 +137,29 @@ bool PeaceWalkerRuntimeSession::start(
             }
             elf = std::make_unique<psprecomp::Elf32Image>(psprecomp::Elf32Image::from_file(elfPath));
         } else {
-            const std::filesystem::path isoPath(discImagePath);
-            if (!std::filesystem::exists(isoPath)) {
-                return fail("ISO image not found: " + discImagePath);
+            if (!discIso) {
+                return fail("Failed to acquire ISO descriptor");
             }
-            pw::kernel::IsoImage iso(isoPath);
-            const auto entry = iso.find("PSP_GAME/SYSDIR/EBOOT.BIN");
+            const auto entry = discIso->find("PSP_GAME/SYSDIR/EBOOT.BIN");
             if (!entry || entry->directory || entry->size == 0u) {
-                return fail("ISO does not contain PSP_GAME/SYSDIR/EBOOT.BIN");
+                return fail("EBOOT.BIN not found (missing PSP_GAME/SYSDIR/EBOOT.BIN inside ISO)");
             }
             std::vector<std::uint8_t> ebootBytes(entry->size);
             const std::uint64_t offset =
                 static_cast<std::uint64_t>(entry->lba) * static_cast<std::uint64_t>(pw::kernel::IsoImage::kSectorSize);
-            const std::size_t got = iso.read(offset, ebootBytes);
+            const std::size_t got = discIso->read(offset, ebootBytes);
             ebootBytes.resize(got);
+            if (ebootBytes.size() < 4u) {
+                return fail("Failed to read PSP_GAME/SYSDIR/EBOOT.BIN from ISO");
+            }
 
             if (hasEncryptedPspMagic(ebootBytes)) {
                 return fail(
-                    "EBOOT.BIN inside ISO is encrypted (~PSP). Decrypt ULUS-10509 EBOOT.BIN to EBOOT.ELF "
-                    "on your desktop, run psp_recomp, or supply the decrypted EBOOT.ELF to boot.");
+                    "Encrypted EBOOT.BIN requires a legally decrypted executable (EBOOT.ELF). "
+                    "Select your decrypted ULUS-10509 EBOOT.ELF in Game Data, then press Launch.");
             }
             if (!hasElfMagic(ebootBytes)) {
-                return fail("PSP_GAME/SYSDIR/EBOOT.BIN is neither a decrypted ELF32 nor a recognized ~PSP binary.");
+                return fail("Invalid EBOOT.BIN header: expected decrypted MIPS ELF32 or ~PSP binary.");
             }
             elf = std::make_unique<psprecomp::Elf32Image>(
                 psprecomp::Elf32Image::from_bytes(std::move(ebootBytes), "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN"));
@@ -150,7 +177,9 @@ bool PeaceWalkerRuntimeSession::start(
         psprecomp::register_generated_functions(*runtime_);
 
         pw::profile::ProfilePaths paths{};
-        if (!discImagePath.empty()) {
+        if (discIso) {
+            paths.disc_iso = std::move(discIso);
+        } else if (!discImagePath.empty()) {
             paths.disc_image = std::filesystem::path(discImagePath);
         }
         if (!memoryStickDir.empty()) {
@@ -253,7 +282,7 @@ bool PeaceWalkerRuntimeSession::start(
 
         return true;
     } catch (const std::exception &ex) {
-        return fail(std::string("Failed to initialize Peace Walker runtime: ") + ex.what());
+        return fail(ex.what());
     }
 }
 
@@ -269,6 +298,7 @@ void PeaceWalkerRuntimeSession::stop() {
     audioOutput_.stop();
     pw::hle::set_frame_present_hook(nullptr);
     pw::hle::set_ge_draw_hook(nullptr);
+    pw::hle::reset_io_state();
     pw::hle::reset_kernel_hooks();
     pw::kernel::kernel().reset();
     runtime_.reset();
