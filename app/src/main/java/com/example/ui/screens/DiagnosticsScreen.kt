@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Warning
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.model.EbootDecryptResultModel
 import com.example.model.EbootHeaderDiagnosticsModel
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
@@ -68,6 +70,7 @@ fun DiagnosticsScreen(
     uiState: LauncherUiState,
     onSelectIsoUri: (Uri) -> Unit = {},
     onRefreshEbootHeader: () -> Unit = {},
+    onRunLocalEbootDecryption: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -108,7 +111,8 @@ fun DiagnosticsScreen(
                 1 -> EbootHeaderTab(
                     uiState = uiState,
                     onSelectIsoUri = onSelectIsoUri,
-                    onRefreshEbootHeader = onRefreshEbootHeader
+                    onRefreshEbootHeader = onRefreshEbootHeader,
+                    onRunLocalEbootDecryption = onRunLocalEbootDecryption
                 )
                 2 -> PspRuntimeTab(uiState)
                 else -> PhasesAndLicensesTab()
@@ -121,10 +125,12 @@ fun DiagnosticsScreen(
 private fun EbootHeaderTab(
     uiState: LauncherUiState,
     onSelectIsoUri: (Uri) -> Unit,
-    onRefreshEbootHeader: () -> Unit
+    onRefreshEbootHeader: () -> Unit,
+    onRunLocalEbootDecryption: () -> Unit
 ) {
     val context = LocalContext.current
     var copiedFeedback by remember(uiState.ebootDiagnostics) { mutableStateOf(false) }
+    var decryptCopiedFeedback by remember(uiState.ebootDecryptResult) { mutableStateOf(false) }
 
     val isoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -144,14 +150,14 @@ private fun EbootHeaderTab(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "EBOOT.BIN Header Diagnostics (Read-Only)",
+                text = "EBOOT.BIN Header & Local PRX Decryption",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.primary
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "Reads up to 0x180 bytes (0x00..0x17F) of PSP_GAME/SYSDIR/EBOOT.BIN directly through the native ISO file descriptor (IsoImage::from_fd). EBOOT decryption is NOT implemented yet and the ISO is never modified.",
+            text = "Inspects PSP_GAME/SYSDIR/EBOOT.BIN via the native ISO file descriptor (IsoImage::from_fd) and runs local pspDecryptPRX() verification, storing verified ELF output in app-private storage without modifying the ISO.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -162,7 +168,7 @@ private fun EbootHeaderTab(
         ) {
             Button(
                 onClick = { isoPickerLauncher.launch(arrayOf("*/*")) },
-                enabled = !uiState.isInspectingEbootHeader && !uiState.isInspectingIso,
+                enabled = !uiState.isInspectingEbootHeader && !uiState.isInspectingIso && !uiState.isDecryptingEboot,
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
@@ -180,7 +186,7 @@ private fun EbootHeaderTab(
             if (uiState.selectedIsoUri != null) {
                 OutlinedButton(
                     onClick = onRefreshEbootHeader,
-                    enabled = !uiState.isInspectingEbootHeader && !uiState.isInspectingIso,
+                    enabled = !uiState.isInspectingEbootHeader && !uiState.isInspectingIso && !uiState.isDecryptingEboot,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
@@ -202,6 +208,50 @@ private fun EbootHeaderTab(
                 }
             }
         }
+
+        if (uiState.selectedIsoUri != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Button(
+                onClick = onRunLocalEbootDecryption,
+                enabled = !uiState.isDecryptingEboot && !uiState.isInspectingIso && !uiState.isInspectingEbootHeader,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("test_local_eboot_decryption_button"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                if (uiState.isDecryptingEboot) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Decrypting EBOOT.BIN...")
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.LockOpen,
+                        contentDescription = stringResource(R.string.cd_test_local_eboot_decrypt)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Test Local EBOOT Decryption")
+                }
+            }
+        }
+    }
+
+    uiState.ebootDecryptResult?.let { decryptRes ->
+        EbootDecryptionResultCard(
+            result = decryptRes,
+            copiedFeedback = decryptCopiedFeedback,
+            onCopyReport = {
+                val text = decryptRes.formattedReport
+                if (text.isNotBlank()) {
+                    val cm = context.getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("EBOOT.BIN Decryption Report", text))
+                    decryptCopiedFeedback = true
+                }
+            }
+        )
     }
 
     val diag = uiState.ebootDiagnostics
@@ -389,8 +439,8 @@ private fun EbootReportSummaryCard(
         )
         TelemetryRow(
             label = "Decryption Engine",
-            value = "Not Implemented (Diagnostics Only)",
-            valueColor = MaterialTheme.colorScheme.onSurfaceVariant
+            value = "pspdecrypt (PRX/KIRK) — Local Test Ready",
+            valueColor = MaterialTheme.colorScheme.secondary
         )
 
         if (diag.errorMessage.isNotBlank()) {
@@ -455,6 +505,126 @@ private fun EbootReportSummaryCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(if (copiedFeedback) "Diagnostic Report Copied" else "Copy Full Diagnostic Report")
+            }
+        }
+    }
+}
+
+@Composable
+private fun EbootDecryptionResultCard(
+    result: EbootDecryptResultModel,
+    copiedFeedback: Boolean,
+    onCopyReport: () -> Unit
+) {
+    val statusLabel = when {
+        result.ok && result.alreadyDecrypted -> "ALREADY ELF"
+        result.ok && result.validElfMagic -> "VERIFIED ELF"
+        else -> result.statusCode.ifBlank { "FAILED" }
+    }
+    val (pillBg, pillFg) = if (result.ok && result.validElfMagic) {
+        MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.secondary
+    } else {
+        MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.error
+    }
+
+    TacticalCard(accentBorder = pillFg.copy(alpha = 0.65f)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SectionHeader(
+                title = "Local PRX Decryption Test Result",
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            StatusPill(
+                label = statusLabel,
+                containerColor = pillBg,
+                contentColor = pillFg,
+                modifier = Modifier.testTag("eboot_decrypt_status_pill")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        TelemetryRow("Status Code", result.statusCode.ifBlank { "UNKNOWN" })
+        TelemetryRow("Input EBOOT Size", "${result.inputSize} B")
+        if (result.moduleName.isNotBlank()) {
+            TelemetryRow("PRX Module Name", result.moduleName)
+        }
+        if (result.tagHex.isNotBlank() && result.tagHex != "0x00000000") {
+            TelemetryRow("PRX Tag", result.tagHex)
+        }
+        if (!result.alreadyDecrypted) {
+            TelemetryRow("pspDecryptPRX() Return", result.prxDecryptReturnCode.toString())
+        }
+        TelemetryRow(
+            "Decrypted Output Size",
+            "${result.decryptedSize} B (declared ELF: ${result.declaredElfSize} B)"
+        )
+        TelemetryRow(
+            "Output Magic",
+            if (result.outputMagicHex.isNotBlank()) {
+                "${result.outputMagicHex} (${if (result.validElfMagic) "Valid \\x7FELF" else "Not ELF"})"
+            } else {
+                "Unavailable"
+            },
+            valueColor = if (result.validElfMagic) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+        )
+        if (result.validElfMagic) {
+            TelemetryRow(
+                "ELF Machine / Entry",
+                "${result.elfMachine} (${if (result.elfIsMips) "EM_MIPS" else "non-MIPS"}) / ${result.elfEntryPointHex}"
+            )
+            if (result.outputSha256.isNotBlank()) {
+                TelemetryRow("ELF SHA-256", result.outputSha256.take(24) + "...")
+            }
+        }
+        if (result.wroteOutputFile && result.outputPath.isNotBlank()) {
+            TelemetryRow(
+                "Stored App-Private Path",
+                result.outputPath,
+                valueColor = MaterialTheme.colorScheme.secondary
+            )
+        }
+
+        if (result.errorMessage.isNotBlank()) {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = result.errorMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
+        if (result.formattedReport.isNotBlank()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = onCopyReport,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("copy_eboot_decrypt_report_button"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = stringResource(R.string.cd_copy_eboot_decrypt_report)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(if (copiedFeedback) "Decryption Report Copied" else "Copy Decryption Report")
             }
         }
     }
@@ -600,7 +770,7 @@ private fun PhasesAndLicensesTab() {
         TelemetryRow("sp00nznet/psprecomp", "MIT License (C11 static recompiler & HLE reference)")
         TelemetryRow("Jayveer/Chrysalis", "MIT License (C++11 + Zlib SLOT.DAT/STAGEDAT.PDT tool)")
         TelemetryRow("psp-re.github.io", "Community documentation (PRX/ELF/NID RE hub)")
+        TelemetryRow("pspdecrypt (PrxDecrypter / libkirk)", "GPL-2.0 / GPL-3.0 (PPSSPP, Draan KIRK-ENGINE, OpenBSD AES, SHA-1)")
         TelemetryRow("Android NDK / Jetpack / Vulkan", "Apache-2.0 License")
-        TelemetryRow("PPSSPP (Oracle Only)", "GPL-2.0 — External behavior reference ONLY; zero code copied")
     }
 }

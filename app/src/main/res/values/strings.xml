@@ -21,4 +21,6 @@
     <string name="cd_exit_fullscreen">Exit fullscreen mode</string>
     <string name="cd_refresh_eboot_diag">Re-inspect EBOOT.BIN header</string>
     <string name="cd_copy_eboot_diag">Copy EBOOT.BIN diagnostic report</string>
+    <string name="cd_test_local_eboot_decrypt">Test local EBOOT.BIN PRX decryption</string>
+    <string name="cd_copy_eboot_decrypt_report">Copy EBOOT.BIN decryption report</string>
 </resources>

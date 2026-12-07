@@ -1,6 +1,7 @@
 package com.example.nativebridge
 
 import android.view.Surface
+import com.example.model.EbootDecryptResultModel
 import com.example.model.EbootHeaderDiagnosticsModel
 import com.example.model.FrameTelemetryModel
 import com.example.model.GpuCapabilitiesModel
@@ -81,6 +82,19 @@ object NativeBridge {
     private external fun nativeInspectIsoEbootHeaderJson(
         discFd: Int,
         discDisplayName: String,
+        cacheDir: String
+    ): String
+
+    private external fun nativeDecryptEbootBytesJson(
+        ebootBytes: ByteArray,
+        sourceDisplayName: String,
+        outputElfPath: String
+    ): String
+
+    private external fun nativeDecryptIsoEbootFromFdJson(
+        discFd: Int,
+        discDisplayName: String,
+        outputElfPath: String,
         cacheDir: String
     ): String
 
@@ -367,6 +381,83 @@ object NativeBridge {
                 errorStage = "DIAGNOSTIC_PARSE_ERROR",
                 errorMessage = "Failed to parse native EBOOT diagnostic JSON: ${err.message}",
                 isoDisplayName = discDisplayName
+            )
+        }
+    }
+
+    fun decryptEbootBytes(
+        ebootBytes: ByteArray,
+        sourceDisplayName: String = "EBOOT.BIN",
+        outputElfPath: String = ""
+    ): EbootDecryptResultModel {
+        if (!isLoaded) {
+            return EbootDecryptResultModel(
+                ok = false,
+                statusCode = "NATIVE_UNAVAILABLE",
+                errorMessage = loadError ?: "Native library libpw_native is not loaded.",
+                sourceDisplayName = sourceDisplayName
+            )
+        }
+        val raw = nativeDecryptEbootBytesJson(ebootBytes, sourceDisplayName, outputElfPath)
+        return parseEbootDecryptResultJson(raw, sourceDisplayName)
+    }
+
+    fun decryptIsoEbootFromFd(
+        discFd: Int,
+        discDisplayName: String = "",
+        outputElfPath: String = "",
+        cacheDir: String = ""
+    ): EbootDecryptResultModel {
+        if (!isLoaded) {
+            return EbootDecryptResultModel(
+                ok = false,
+                statusCode = "NATIVE_UNAVAILABLE",
+                errorMessage = loadError ?: "Native library libpw_native is not loaded.",
+                sourceDisplayName = discDisplayName
+            )
+        }
+        val raw = nativeDecryptIsoEbootFromFdJson(discFd, discDisplayName, outputElfPath, cacheDir)
+        return parseEbootDecryptResultJson(raw, discDisplayName)
+    }
+
+    private fun parseEbootDecryptResultJson(
+        raw: String,
+        fallbackDisplayName: String
+    ): EbootDecryptResultModel {
+        return runCatching {
+            val json = JSONObject(raw)
+            EbootDecryptResultModel(
+                ok = json.optBoolean("ok", false),
+                alreadyDecrypted = json.optBoolean("alreadyDecrypted", false),
+                statusCode = json.optString("statusCode", ""),
+                errorMessage = json.optString("errorMessage", ""),
+                sourceDisplayName = json.optString("sourceDisplayName", fallbackDisplayName),
+                inputSize = json.optLong("inputSize", 0L),
+                declaredElfSize = json.optLong("declaredElfSize", 0L),
+                declaredPspSize = json.optLong("declaredPspSize", 0L),
+                declaredCompSize = json.optLong("declaredCompSize", 0L),
+                compAttributeHex = json.optString("compAttributeHex", ""),
+                tagHex = json.optString("tagHex", ""),
+                moduleName = json.optString("moduleName", ""),
+                prxDecryptReturnCode = json.optInt("prxDecryptReturnCode", 0),
+                decryptedSize = json.optLong("decryptedSize", 0L),
+                validElfMagic = json.optBoolean("validElfMagic", false),
+                gzipCompressedOutput = json.optBoolean("gzipCompressedOutput", false),
+                outputMagicHex = json.optString("outputMagicHex", ""),
+                elfEntryPointHex = json.optString("elfEntryPointHex", ""),
+                elfMachine = json.optInt("elfMachine", 0),
+                elfIsMips = json.optBoolean("elfIsMips", false),
+                outputSha256 = json.optString("outputSha256", ""),
+                wroteOutputFile = json.optBoolean("wroteOutputFile", false),
+                outputPath = json.optString("outputPath", ""),
+                formattedReport = json.optString("formattedReport", "")
+            )
+        }.getOrElse { err ->
+            EbootDecryptResultModel(
+                ok = false,
+                statusCode = "DECRYPT_PARSE_ERROR",
+                errorMessage = "Failed to parse native EBOOT decryption JSON: ${err.message}",
+                sourceDisplayName = fallbackDisplayName
             )
         }
     }

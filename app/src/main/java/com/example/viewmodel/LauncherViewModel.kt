@@ -13,6 +13,7 @@ import com.example.data.DeviceSystemProbe
 import com.example.data.PspIsoInspector
 import com.example.data.SettingsRepository
 import com.example.model.DeviceEnvironmentInfo
+import com.example.model.EbootDecryptResultModel
 import com.example.model.EbootHeaderDiagnosticsModel
 import com.example.model.FpsTarget
 import com.example.model.FrameTelemetryModel
@@ -48,6 +49,8 @@ data class LauncherUiState(
     val selectedIsoUri: Uri? = null,
     val ebootDiagnostics: EbootHeaderDiagnosticsModel? = null,
     val isInspectingEbootHeader: Boolean = false,
+    val ebootDecryptResult: EbootDecryptResultModel? = null,
+    val isDecryptingEboot: Boolean = false,
     val decryptedEbootName: String? = null,
     val decryptedEbootPath: String? = null,
     val isInspectingIso: Boolean = false,
@@ -247,6 +250,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     isInspectingIso = true,
                     isInspectingEbootHeader = true,
+                    ebootDecryptResult = null,
                     selectedIsoUri = uri
                 )
             }
@@ -310,6 +314,65 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                 discDisplayName = displayName,
                 cacheDir = isoCacheDir.absolutePath
             )
+        }
+    }
+
+    fun runLocalEbootDecryptionTest() {
+        val uri = _uiState.value.selectedIsoUri ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val displayName = _uiState.value.isoResult?.fileName?.takeIf { it.isNotBlank() }
+                ?: resolveDisplayName(app, uri)
+                ?: "ULUS-10509.iso"
+            _uiState.update { it.copy(isDecryptingEboot = true) }
+
+            val runtimeDir = File(app.filesDir, "runtime").apply { mkdirs() }
+            val outputElfFile = File(runtimeDir, "EBOOT_decrypted.elf")
+            val isoCacheDir = File(app.cacheDir, "iso_cache").apply { mkdirs() }
+
+            val openResult = runCatching {
+                app.contentResolver.openFileDescriptor(uri, "r")
+            }
+            val pfd = openResult.getOrNull()
+            val result = if (pfd == null) {
+                EbootDecryptResultModel(
+                    ok = false,
+                    statusCode = "ISO_OPEN_FAILED",
+                    errorMessage = "Failed to acquire ISO descriptor ($displayName): " +
+                        (openResult.exceptionOrNull()?.message
+                            ?: "ContentResolver returned a null file descriptor"),
+                    sourceDisplayName = displayName
+                )
+            } else {
+                // Preserve FD-based ISO reading: pass raw POSIX fd directly to native
+                // IsoImage::from_fd (duplicating via fcntl(F_DUPFD_CLOEXEC), never /proc/self/fd).
+                pfd.use { descriptor ->
+                    NativeBridge.decryptIsoEbootFromFd(
+                        discFd = descriptor.fd,
+                        discDisplayName = displayName,
+                        outputElfPath = outputElfFile.absolutePath,
+                        cacheDir = isoCacheDir.absolutePath
+                    )
+                }
+            }
+
+            _uiState.update { state ->
+                val stagedValidElf = result.ok && result.wroteOutputFile && result.validElfMagic
+                state.copy(
+                    ebootDecryptResult = result,
+                    isDecryptingEboot = false,
+                    decryptedEbootName = if (stagedValidElf) {
+                        "EBOOT_decrypted.elf (Local PRX Decrypt)"
+                    } else {
+                        state.decryptedEbootName
+                    },
+                    decryptedEbootPath = if (stagedValidElf) {
+                        result.outputPath
+                    } else {
+                        state.decryptedEbootPath
+                    }
+                )
+            }
         }
     }
 

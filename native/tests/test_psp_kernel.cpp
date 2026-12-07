@@ -1,5 +1,6 @@
 // Unit tests for cooperative PSP kernel, savedata KIRK crypto/store, PSMF demuxer, and HLE.
 #include "psp_runtime/hle/hle_common.hpp"
+#include "psp_runtime/kernel/eboot_decryptor.hpp"
 #include "psp_runtime/kernel/eboot_header_diagnostics.hpp"
 #include "psp_runtime/kernel/iso_image.hpp"
 #include "psp_runtime/kernel/kernel.hpp"
@@ -12,16 +13,23 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+extern "C" {
+#include "libkirk/kirk_engine.h"
+#include "libkirk/SHA1.h"
+}
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -771,6 +779,310 @@ void test_eboot_header_diagnostics() {
     }
 }
 
+std::vector<std::uint8_t> build_synthetic_type2_prx_D91613F0(
+    const std::vector<std::uint8_t> &plain_payload) {
+    assert(plain_payload.size() >= 16u && (plain_payload.size() % 16u) == 0u);
+    assert(kirk_init() == KIRK_OPERATION_SUCCESS);
+
+    constexpr std::uint32_t kTag = 0xD91613F0u;
+    constexpr int kKeyCode = 0x5D;
+    const std::array<u8, 16> kSeed = {
+        0xEB, 0xFF, 0x40, 0xD8, 0xB4, 0x1A, 0xE1, 0x66,
+        0x91, 0x3B, 0x8F, 0x64, 0xB6, 0xFC, 0xB7, 0x12
+    };
+
+    const std::uint32_t payload_size = static_cast<std::uint32_t>(plain_payload.size());
+    const std::uint32_t total_prx_size = 0x150u + payload_size;
+
+    // 1. Construct 0x80-byte PSP_Header prefix.
+    std::array<std::uint8_t, 0x80> prx_header{};
+    prx_header[0] = 0x7Eu;
+    prx_header[1] = 'P';
+    prx_header[2] = 'S';
+    prx_header[3] = 'P';
+    const char *mod = "mgp_main";
+    std::memcpy(prx_header.data() + 0x0Au, mod, std::strlen(mod));
+    prx_header[0x28u] = static_cast<std::uint8_t>(payload_size & 0xFFu);
+    prx_header[0x29u] = static_cast<std::uint8_t>((payload_size >> 8u) & 0xFFu);
+    prx_header[0x2Au] = static_cast<std::uint8_t>((payload_size >> 16u) & 0xFFu);
+    prx_header[0x2Bu] = static_cast<std::uint8_t>((payload_size >> 24u) & 0xFFu);
+    prx_header[0x2Cu] = static_cast<std::uint8_t>(total_prx_size & 0xFFu);
+    prx_header[0x2Du] = static_cast<std::uint8_t>((total_prx_size >> 8u) & 0xFFu);
+    prx_header[0x2Eu] = static_cast<std::uint8_t>((total_prx_size >> 16u) & 0xFFu);
+    prx_header[0x2Fu] = static_cast<std::uint8_t>((total_prx_size >> 24u) & 0xFFu);
+
+    // 2. Build KIRK CMD1 plaintext packet (0x90 header + 0x80 prx_header + payload) and sign via kirk_CMD0.
+    const std::size_t cmd1_size = sizeof(KIRK_CMD1_HEADER) + 0x80u + plain_payload.size();
+    std::vector<u8> cmd1_in(cmd1_size, 0u);
+    std::vector<u8> cmd1_out(cmd1_size, 0u);
+    auto *hdr_in = reinterpret_cast<KIRK_CMD1_HEADER *>(cmd1_in.data());
+    for (std::size_t i = 0u; i < 16u; ++i) {
+        hdr_in->AES_key[i] = static_cast<u8>(0x30u + i);
+        hdr_in->CMAC_key[i] = static_cast<u8>(0xA0u + i);
+    }
+    hdr_in->mode = KIRK_MODE_CMD1;
+    hdr_in->data_size = payload_size;
+    hdr_in->data_offset = 0x80u;
+    std::memcpy(cmd1_in.data() + sizeof(KIRK_CMD1_HEADER), prx_header.data(), prx_header.size());
+    std::memcpy(cmd1_in.data() + sizeof(KIRK_CMD1_HEADER) + 0x80u, plain_payload.data(), plain_payload.size());
+    assert(kirk_CMD0(cmd1_out.data(), cmd1_in.data(), static_cast<int>(cmd1_size), 0) == KIRK_OPERATION_SUCCESS);
+
+    // 3. Compute Type 2 expanded xorbuf (identical to expandSeed in PrxDecrypter.cpp).
+    std::array<u8, 0x90> xorbuf{};
+    for (std::size_t i = 0u; i < xorbuf.size(); i += 0x10u) {
+        std::memcpy(xorbuf.data() + i, kSeed.data(), 0x10u);
+        xorbuf[i] = static_cast<u8>(i / 0x10u);
+    }
+    kirk7(xorbuf.data(), xorbuf.data(), xorbuf.size(), kKeyCode);
+
+    // 4. Invert decryptKirkHeader() to obtain plain_kirk_header[0x40].
+    std::array<u8, 0x40> plain_kirk_header{};
+    for (std::size_t i = 0u; i < 0x40u; ++i) {
+        plain_kirk_header[i] = static_cast<u8>(cmd1_out[i] ^ xorbuf[0x50u + i]);
+    }
+    kirk4(plain_kirk_header.data(), plain_kirk_header.data(), 0x40u, kKeyCode);
+    for (std::size_t i = 0u; i < 0x40u; ++i) {
+        plain_kirk_header[i] = static_cast<u8>(plain_kirk_header[i] ^ xorbuf[0x10u + i]);
+    }
+
+    std::array<u8, 4> tag_bytes = {
+        static_cast<u8>(kTag & 0xFFu),
+        static_cast<u8>((kTag >> 8u) & 0xFFu),
+        static_cast<u8>((kTag >> 16u) & 0xFFu),
+        static_cast<u8>((kTag >> 24u) & 0xFFu)
+    };
+    std::array<u8, 0x58> empty_bytes{};
+    std::array<u8, 0x10> plain_id{};
+    for (std::size_t i = 0u; i < plain_id.size(); ++i) {
+        plain_id[i] = static_cast<u8>(0x11u + i);
+    }
+    std::array<u8, 0x10> kirk_metadata{};
+    std::memcpy(kirk_metadata.data(), cmd1_out.data() + 0x70u, 0x10u);
+
+    // 5. Compute Type 2 header SHA-1 over tag + xorbuf[0..0x0F] + empty + id + kirkHeader + kirkMetadata + prxHeader.
+    SHA_CTX sha_ctx;
+    SHAInit(&sha_ctx);
+    SHAUpdate(&sha_ctx, tag_bytes.data(), static_cast<int>(tag_bytes.size()));
+    SHAUpdate(&sha_ctx, xorbuf.data(), 0x10);
+    SHAUpdate(&sha_ctx, empty_bytes.data(), static_cast<int>(empty_bytes.size()));
+    SHAUpdate(&sha_ctx, plain_id.data(), static_cast<int>(plain_id.size()));
+    SHAUpdate(&sha_ctx, plain_kirk_header.data(), static_cast<int>(plain_kirk_header.size()));
+    SHAUpdate(&sha_ctx, kirk_metadata.data(), static_cast<int>(kirk_metadata.size()));
+    SHAUpdate(&sha_ctx, prx_header.data(), static_cast<int>(prx_header.size()));
+    std::array<u8, 0x14> plain_sha1{};
+    SHAFinal(plain_sha1.data(), &sha_ctx);
+
+    // 6. Invert PRXType2::decrypt(0x5D) which runs kirk7 over {id[0x10], sha1[0x14], kirkHeader[0x3C]}.
+    std::array<u8, 0x60> enc_block{};
+    std::memcpy(enc_block.data(), plain_id.data(), 0x10u);
+    std::memcpy(enc_block.data() + 0x10u, plain_sha1.data(), 0x14u);
+    std::memcpy(enc_block.data() + 0x24u, plain_kirk_header.data(), 0x3Cu);
+    kirk4(enc_block.data(), enc_block.data(), enc_block.size(), kKeyCode);
+
+    std::array<u8, 0x40> enc_kirk_header{};
+    std::memcpy(enc_kirk_header.data(), enc_block.data() + 0x24u, 0x3Cu);
+    std::memcpy(enc_kirk_header.data() + 0x3Cu, plain_kirk_header.data() + 0x3Cu, 0x04u);
+
+    // 7. Assemble final Type 2 ~PSP PRX file.
+    std::vector<std::uint8_t> prx(total_prx_size, 0u);
+    std::memcpy(prx.data(), prx_header.data(), 0x80u);
+    std::memcpy(prx.data() + 0x80u, enc_kirk_header.data(), 0x30u);
+    std::memcpy(prx.data() + 0xB0u, kirk_metadata.data(), 0x10u);
+    std::memcpy(prx.data() + 0xC0u, enc_kirk_header.data() + 0x30u, 0x10u);
+    std::memcpy(prx.data() + 0xD0u, tag_bytes.data(), 4u);
+    std::memcpy(prx.data() + 0x12Cu, enc_block.data() + 0x10u, 0x14u);
+    std::memcpy(prx.data() + 0x140u, enc_block.data(), 0x10u);
+    std::memcpy(prx.data() + 0x150u, cmd1_out.data() + sizeof(KIRK_CMD1_HEADER) + 0x80u, plain_payload.size());
+    return prx;
+}
+
+void test_eboot_decryptor() {
+    // 1. Bounds & negative validation cases.
+    {
+        const std::vector<std::uint8_t> empty;
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(empty, "empty.bin");
+        assert(!res.ok);
+        assert(res.status_code == "INPUT_EMPTY");
+    }
+    {
+        const std::array<std::uint8_t, 3> tiny = {0x7Eu, 'P', 'S'};
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(tiny, "tiny.bin");
+        assert(!res.ok);
+        assert(res.status_code == "INPUT_TOO_SMALL");
+    }
+    {
+        std::vector<std::uint8_t> short_psp(0x100u, 0u);
+        short_psp[0] = 0x7Eu;
+        short_psp[1] = 'P';
+        short_psp[2] = 'S';
+        short_psp[3] = 'P';
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(short_psp, "short_psp.bin");
+        assert(!res.ok);
+        assert(res.status_code == "INPUT_TOO_SMALL");
+    }
+    {
+        std::vector<std::uint8_t> bad_magic(0x200u, 0xCCu);
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(bad_magic, "bad_magic.bin");
+        assert(!res.ok);
+        assert(res.status_code == "UNSUPPORTED_MAGIC");
+    }
+    {
+        // Truncated ELF.
+        std::vector<std::uint8_t> short_elf(32u, 0u);
+        short_elf[0] = 0x7Fu;
+        short_elf[1] = 'E';
+        short_elf[2] = 'L';
+        short_elf[3] = 'F';
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(short_elf, "short.elf");
+        assert(!res.ok);
+        assert(res.status_code == "TRUNCATED_ELF");
+    }
+
+    // Build a valid 64-byte synthetic MIPS32 little-endian ELF payload.
+    std::vector<std::uint8_t> plain_elf(64u, 0u);
+    plain_elf[0] = 0x7Fu;
+    plain_elf[1] = 'E';
+    plain_elf[2] = 'L';
+    plain_elf[3] = 'F';
+    plain_elf[4] = 1u; // ELFCLASS32
+    plain_elf[5] = 1u; // ELFDATA2LSB
+    plain_elf[6] = 1u; // EV_CURRENT
+    plain_elf[16] = 2u; // ET_EXEC
+    plain_elf[18] = 8u; // EM_MIPS
+    plain_elf[20] = 1u; // EV_CURRENT
+    plain_elf[24] = 0x00u;
+    plain_elf[25] = 0x40u;
+    plain_elf[26] = 0x80u;
+    plain_elf[27] = 0x08u; // e_entry = 0x08804000
+    for (std::size_t i = 52u; i < plain_elf.size(); ++i) {
+        plain_elf[i] = static_cast<std::uint8_t>(i ^ 0x5Au);
+    }
+
+    // 2. Already-decrypted ELF pass-through.
+    {
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(plain_elf, "plain.elf");
+        assert(res.ok);
+        assert(res.already_decrypted);
+        assert(res.status_code == "ALREADY_DECRYPTED_ELF");
+        assert(res.valid_elf_magic);
+        assert(res.elf_is_mips);
+        assert(res.elf_entry_point == 0x08804000u);
+        assert(res.decrypted_size == plain_elf.size());
+        assert(res.output_bytes == plain_elf);
+        assert(res.output_sha256.size() == 64u);
+    }
+
+    // 3. Synthetic Type 2 PRX (tag 0xD91613F0) round-trip decryption through verbatim pspDecryptPRX().
+    const auto synthetic_prx = build_synthetic_type2_prx_D91613F0(plain_elf);
+    {
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(synthetic_prx, "synthetic_type2.prx");
+        assert(res.ok);
+        assert(!res.already_decrypted);
+        assert(res.status_code == "DECRYPTED_ELF_VERIFIED");
+        assert(res.tag == 0xD91613F0u);
+        assert(res.module_name == "mgp_main");
+        assert(res.declared_elf_size == plain_elf.size());
+        assert(res.prx_decrypt_return_code == static_cast<int>(plain_elf.size()));
+        assert(res.decrypted_size == plain_elf.size());
+        assert(res.valid_elf_magic);
+        assert(!res.gzip_compressed_output);
+        assert(res.elf_is_mips);
+        assert(res.elf_machine == 8u);
+        assert(res.elf_entry_point == 0x08804000u);
+        assert(res.output_bytes == plain_elf);
+        assert(res.output_sha256.size() == 64u);
+
+        const std::string json = pw::kernel::eboot_decrypt_result_to_json(res);
+        assert(json.find("\"ok\":true") != std::string::npos);
+        assert(json.find("\"statusCode\":\"DECRYPTED_ELF_VERIFIED\"") != std::string::npos);
+        assert(json.find("\"tagHex\":\"0xD91613F0\"") != std::string::npos);
+
+        const std::string text = pw::kernel::format_eboot_decrypt_report_text(res);
+        assert(text.find("0xD91613F0") != std::string::npos);
+        assert(text.find("7F 45 4C 46") != std::string::npos);
+    }
+
+    // 4. Negative PRX header / payload integrity checks derived from synthetic_prx.
+    {
+        auto bad_comp = synthetic_prx;
+        write_le32_iso(bad_comp, 0xB0u, 0u);
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(bad_comp, "zero_comp.prx");
+        assert(!res.ok);
+        assert(res.status_code == "INVALID_COMP_SIZE");
+    }
+    {
+        auto bad_off = synthetic_prx;
+        write_le32_iso(bad_off, 0xB4u, 0x00100000u);
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(bad_off, "bad_offset.prx");
+        assert(!res.ok);
+        assert(res.status_code == "INVALID_DATA_OFFSET");
+    }
+    {
+        auto trunc_payload = synthetic_prx;
+        write_le32_iso(trunc_payload, 0xB0u, 4096u);
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(trunc_payload, "trunc_payload.prx");
+        assert(!res.ok);
+        assert(res.status_code == "TRUNCATED_PRX_PAYLOAD");
+    }
+    {
+        auto unknown_tag = synthetic_prx;
+        write_le32_iso(unknown_tag, 0xD0u, 0xDEADBEEFu);
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(unknown_tag, "unknown_tag.prx");
+        assert(!res.ok);
+        assert(res.status_code == "PRX_DECRYPT_FAILED");
+        assert(res.prx_decrypt_return_code == -1);
+    }
+    {
+        auto tampered_payload = synthetic_prx;
+        tampered_payload[0x150u] ^= 0xFFu;
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(tampered_payload, "tampered.prx");
+        assert(!res.ok);
+        assert(res.status_code == "PRX_DECRYPT_FAILED");
+        assert(res.prx_decrypt_return_code == -4);
+    }
+
+#if !defined(_WIN32)
+    // 5. End-to-end FD-based ISO extraction + PRX decryption + atomic ELF write to private storage.
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "pw_eboot_decrypt_unit_tests";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+
+        const auto iso_bytes = build_synthetic_iso_with_eboot(&synthetic_prx);
+        const auto iso_path = tmp_dir / "synthetic_pw.iso";
+        {
+            std::ofstream out(iso_path, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(iso_bytes.data()),
+                      static_cast<std::streamsize>(iso_bytes.size()));
+        }
+
+        const int fd = ::open(iso_path.c_str(), O_RDONLY);
+        assert(fd >= 0);
+        assert(::lseek(fd, 512, SEEK_SET) == 512);
+
+        const auto out_elf_path = tmp_dir / "runtime" / "EBOOT_decrypted.elf";
+        const auto res = pw::kernel::decrypt_iso_eboot_from_fd(fd, "synthetic_pw.iso", out_elf_path);
+        // Caller's FD offset must be untouched (IsoImage::from_fd uses dup + pread).
+        assert(::lseek(fd, 0, SEEK_CUR) == 512);
+        ::close(fd);
+
+        assert(res.ok);
+        assert(res.valid_elf_magic);
+        assert(res.wrote_output_file);
+        assert(res.output_path == out_elf_path.string());
+        assert(std::filesystem::exists(out_elf_path));
+
+        std::ifstream elf_in(out_elf_path, std::ios::binary);
+        std::vector<std::uint8_t> disk_bytes(
+            (std::istreambuf_iterator<char>(elf_in)),
+            std::istreambuf_iterator<char>());
+        assert(disk_bytes == plain_elf);
+
+        std::filesystem::remove_all(tmp_dir);
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -780,6 +1092,7 @@ int main() {
     test_kernel_memory_and_media();
     test_iso_image_fd_operations();
     test_eboot_header_diagnostics();
+    test_eboot_decryptor();
     std::cout << "pw_psp_kernel_tests: all tests passed.\n";
     return 0;
 }

@@ -260,3 +260,30 @@ data class EbootHeaderDiagnosticsModel(
     val hexDump: String = "",
     val formattedReport: String = ""
 )
+
+data class EbootDecryptResultModel(
+    val ok: Boolean = false,
+    val alreadyDecrypted: Boolean = false,
+    val statusCode: String = "",
+    val errorMessage: String = "",
+    val sourceDisplayName: String = "",
+    val inputSize: Long = 0L,
+    val declaredElfSize: Long = 0L,
+    val declaredPspSize: Long = 0L,
+    val declaredCompSize: Long = 0L,
+    val compAttributeHex: String = "",
+    val tagHex: String = "",
+    val moduleName: String = "",
+    val prxDecryptReturnCode: Int = 0,
+    val decryptedSize: Long = 0L,
+    val validElfMagic: Boolean = false,
+    val gzipCompressedOutput: Boolean = false,
+    val outputMagicHex: String = "",
+    val elfEntryPointHex: String = "",
+    val elfMachine: Int = 0,
+    val elfIsMips: Boolean = false,
+    val outputSha256: String = "",
+    val wroteOutputFile: Boolean = false,
+    val outputPath: String = "",
+    val formattedReport: String = ""
+)

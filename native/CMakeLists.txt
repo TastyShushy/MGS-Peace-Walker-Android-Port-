@@ -1,9 +1,32 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(pw_native LANGUAGES CXX)
+project(pw_native LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Verbatim upstream pspdecrypt PRX decryption + KIRK/AES/SHA-1 dependencies
+# (excludes PSAR, IPL, and CLI modules).
+add_library(pw_prxdecrypt STATIC
+    third_party/pspdecrypt/PrxDecrypter.cpp
+    third_party/pspdecrypt/libkirk/kirk_engine.c
+    third_party/pspdecrypt/libkirk/AES.c
+    third_party/pspdecrypt/libkirk/SHA1.c
+    third_party/pspdecrypt/libkirk/bn.c
+    third_party/pspdecrypt/libkirk/ec.c
+)
+
+target_include_directories(pw_prxdecrypt PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pspdecrypt
+)
+
+target_compile_options(pw_prxdecrypt PRIVATE
+    -w
+)
 
 # Platform-independent core library (compiles on Android NDK and host Linux/macOS/Windows)
 add_library(pw_core STATIC
@@ -36,6 +59,7 @@ add_library(pw_core STATIC
     psp_runtime/hle/hle_system_sync.cpp
     psp_runtime/hle/hle_threadman.cpp
     psp_runtime/hle/hle_utility.cpp
+    psp_runtime/kernel/eboot_decryptor.cpp
     psp_runtime/kernel/eboot_header_diagnostics.cpp
     psp_runtime/kernel/iso_image.cpp
     psp_runtime/kernel/kernel.cpp
@@ -61,6 +85,10 @@ target_include_directories(pw_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${CMAKE_CURRENT_SOURCE_DIR}/psprecomp/include
+)
+
+target_link_libraries(pw_core PUBLIC
+    pw_prxdecrypt
 )
 
 target_compile_options(pw_core PRIVATE

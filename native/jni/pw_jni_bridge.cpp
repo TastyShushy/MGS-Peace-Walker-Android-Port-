@@ -1,5 +1,6 @@
 #include "core/native_engine.h"
 #include "graphics/dynamic_resolution/resolution_scaler.h"
+#include "psp_runtime/kernel/eboot_decryptor.hpp"
 #include "psp_runtime/kernel/eboot_header_diagnostics.hpp"
 #include "psp_runtime/psp_memory_map.h"
 
@@ -436,6 +437,123 @@ Java_com_example_nativebridge_NativeBridge_nativeInspectIsoEbootHeaderJson(
        << "\"formattedReport\":\"" << escapeJson(formattedReport) << "\""
        << "}";
     return env->NewStringUTF(js.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_nativebridge_NativeBridge_nativeDecryptEbootBytesJson(
+    JNIEnv* env,
+    jobject,
+    jbyteArray ebootBytes,
+    jstring sourceDisplayName,
+    jstring outputElfPath
+) {
+    auto toStdString = [env](jstring str) -> std::string {
+        if (!str) return {};
+        const char* chars = env->GetStringUTFChars(str, nullptr);
+        if (!chars) return {};
+        std::string out(chars);
+        env->ReleaseStringUTFChars(str, chars);
+        return out;
+    };
+
+    const std::string displayName = toStdString(sourceDisplayName);
+    const std::string outputPathStr = toStdString(outputElfPath);
+
+    if (!ebootBytes) {
+        pw::kernel::EbootDecryptResult err{};
+        err.ok = false;
+        err.status_code = "INPUT_NULL";
+        err.source_display_name = displayName;
+        err.error_message = "Input EBOOT byte array is null.";
+        return env->NewStringUTF(pw::kernel::eboot_decrypt_result_to_json(err).c_str());
+    }
+
+    const jsize arrayLen = env->GetArrayLength(ebootBytes);
+    if (arrayLen <= 0) {
+        pw::kernel::EbootDecryptResult err{};
+        err.ok = false;
+        err.status_code = "INPUT_EMPTY";
+        err.source_display_name = displayName;
+        err.error_message = "Input EBOOT byte array is empty.";
+        return env->NewStringUTF(pw::kernel::eboot_decrypt_result_to_json(err).c_str());
+    }
+    if (static_cast<std::size_t>(arrayLen) > pw::kernel::EbootDecryptResult::kMaxEbootSizeBytes) {
+        pw::kernel::EbootDecryptResult err{};
+        err.ok = false;
+        err.status_code = "INPUT_TOO_LARGE";
+        err.source_display_name = displayName;
+        err.input_size = static_cast<std::size_t>(arrayLen);
+        err.error_message = "Input EBOOT byte array exceeds maximum allowed size.";
+        return env->NewStringUTF(pw::kernel::eboot_decrypt_result_to_json(err).c_str());
+    }
+
+    std::vector<std::uint8_t> buffer(static_cast<std::size_t>(arrayLen));
+    env->GetByteArrayRegion(
+        ebootBytes,
+        0,
+        arrayLen,
+        reinterpret_cast<jbyte*>(buffer.data())
+    );
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        pw::kernel::EbootDecryptResult err{};
+        err.ok = false;
+        err.status_code = "JNI_COPY_FAILED";
+        err.source_display_name = displayName;
+        err.error_message = "Failed to copy EBOOT byte array across JNI boundary.";
+        return env->NewStringUTF(pw::kernel::eboot_decrypt_result_to_json(err).c_str());
+    }
+
+    pw::kernel::EbootDecryptResult result =
+        pw::kernel::decrypt_eboot_prx_bytes(buffer, displayName);
+    if (result.ok && !outputPathStr.empty()) {
+        std::string ioErr;
+        if (!pw::kernel::write_decrypted_elf_atomically(
+                std::filesystem::path(outputPathStr),
+                result.output_bytes,
+                ioErr)) {
+            result.ok = false;
+            result.wrote_output_file = false;
+            result.status_code = "OUTPUT_WRITE_FAILED";
+            result.error_message = ioErr;
+        } else {
+            result.wrote_output_file = true;
+            result.output_path = outputPathStr;
+        }
+    }
+
+    return env->NewStringUTF(pw::kernel::eboot_decrypt_result_to_json(result).c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_nativebridge_NativeBridge_nativeDecryptIsoEbootFromFdJson(
+    JNIEnv* env,
+    jobject,
+    jint discFd,
+    jstring discDisplayName,
+    jstring outputElfPath,
+    jstring cacheDir
+) {
+    auto toStdString = [env](jstring str) -> std::string {
+        if (!str) return {};
+        const char* chars = env->GetStringUTFChars(str, nullptr);
+        if (!chars) return {};
+        std::string out(chars);
+        env->ReleaseStringUTFChars(str, chars);
+        return out;
+    };
+
+    const std::string displayName = toStdString(discDisplayName);
+    const std::string outputPathStr = toStdString(outputElfPath);
+    const std::string cacheDirStr = toStdString(cacheDir);
+
+    const pw::kernel::EbootDecryptResult result = pw::kernel::decrypt_iso_eboot_from_fd(
+        static_cast<int>(discFd),
+        displayName,
+        outputPathStr.empty() ? std::filesystem::path{} : std::filesystem::path(outputPathStr),
+        cacheDirStr.empty() ? std::filesystem::path{} : std::filesystem::path(cacheDirStr)
+    );
+    return env->NewStringUTF(pw::kernel::eboot_decrypt_result_to_json(result).c_str());
 }
 
 } // extern "C"

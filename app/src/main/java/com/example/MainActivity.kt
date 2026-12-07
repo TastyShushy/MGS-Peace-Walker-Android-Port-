@@ -406,7 +406,8 @@ private fun DestinationHost(
         LauncherDestination.DIAGNOSTICS -> DiagnosticsScreen(
             uiState = uiState,
             onSelectIsoUri = viewModel::inspectIsoUri,
-            onRefreshEbootHeader = viewModel::refreshEbootHeaderDiagnostics
+            onRefreshEbootHeader = viewModel::refreshEbootHeaderDiagnostics,
+            onRunLocalEbootDecryption = viewModel::runLocalEbootDecryptionTest
         )
     }
 }
