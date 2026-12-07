@@ -1,5 +1,6 @@
 #include "core/native_engine.h"
 #include "graphics/dynamic_resolution/resolution_scaler.h"
+#include "psp_runtime/kernel/eboot_header_diagnostics.hpp"
 #include "psp_runtime/psp_memory_map.h"
 
 #include <android/native_window_jni.h>
@@ -327,6 +328,112 @@ Java_com_example_nativebridge_NativeBridge_nativeGetRuntimeStatusJson(
        << "\"geDrawCalls\":" << st.geDrawCalls << ","
        << "\"dispatchCount\":" << st.dispatchCount << ","
        << "\"statusMessage\":\"" << escapeJson(st.statusMessage) << "\""
+       << "}";
+    return env->NewStringUTF(js.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_nativebridge_NativeBridge_nativeInspectIsoEbootHeaderJson(
+    JNIEnv* env,
+    jobject,
+    jint discFd,
+    jstring discDisplayName,
+    jstring cacheDir
+) {
+    auto toStdString = [env](jstring str) -> std::string {
+        if (!str) return {};
+        const char* chars = env->GetStringUTFChars(str, nullptr);
+        if (!chars) return {};
+        std::string out(chars);
+        env->ReleaseStringUTFChars(str, chars);
+        return out;
+    };
+
+    const std::string displayName = toStdString(discDisplayName);
+    const std::string cacheDirStr = toStdString(cacheDir);
+    const pw::kernel::EbootHeaderReport report = pw::kernel::inspect_eboot_header_from_fd(
+        static_cast<int>(discFd),
+        displayName,
+        cacheDirStr.empty() ? std::filesystem::path{} : std::filesystem::path(cacheDirStr)
+    );
+
+    auto formatHex4 = [](const std::array<std::uint8_t, 4>& b) -> std::string {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%02X %02X %02X %02X",
+                      static_cast<unsigned>(b[0]),
+                      static_cast<unsigned>(b[1]),
+                      static_cast<unsigned>(b[2]),
+                      static_cast<unsigned>(b[3]));
+        return std::string(buf);
+    };
+    auto formatAscii4 = [](const std::array<std::uint8_t, 4>& b) -> std::string {
+        std::string out;
+        out.reserve(4);
+        for (std::uint8_t c : b) {
+            out.push_back((c >= 0x20u && c <= 0x7Eu) ? static_cast<char>(c) : '.');
+        }
+        return out;
+    };
+    auto hexU32 = [](std::uint32_t v) -> std::string {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0x%08X", v);
+        return std::string(buf);
+    };
+    auto hexU16 = [](std::uint16_t v) -> std::string {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0x%04X", v);
+        return std::string(buf);
+    };
+    auto hexU8 = [](std::uint8_t v) -> std::string {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0x%02X", v);
+        return std::string(buf);
+    };
+
+    const std::string hexDump = pw::kernel::format_eboot_header_hex_dump(report.raw_header);
+    const std::string formattedReport = pw::kernel::format_eboot_header_report_text(report);
+
+    std::ostringstream js;
+    js << "{"
+       << "\"ok\":" << (report.ok ? "true" : "false") << ","
+       << "\"errorStage\":\"" << escapeJson(report.error_stage) << "\","
+       << "\"errorMessage\":\"" << escapeJson(report.error_message) << "\","
+       << "\"isoDisplayName\":\"" << escapeJson(report.iso_display_name) << "\","
+       << "\"entryPath\":\"" << escapeJson(report.entry_path) << "\","
+       << "\"entryFound\":" << (report.entry_found ? "true" : "false") << ","
+       << "\"entryLba\":" << report.entry_lba << ","
+       << "\"totalSize\":" << report.total_size << ","
+       << "\"bytesRead\":" << report.bytes_read << ","
+       << "\"hasMagic\":" << (report.has_magic ? "true" : "false") << ","
+       << "\"magicHex\":\"" << (report.has_magic ? formatHex4(report.magic_bytes) : "") << "\","
+       << "\"magicAscii\":\"" << (report.has_magic ? escapeJson(formatAscii4(report.magic_bytes)) : "") << "\","
+       << "\"magicKind\":\"" << escapeJson(pw::kernel::eboot_magic_kind_to_string(report.magic_kind)) << "\","
+       << "\"hasEncryptionTag\":" << (report.has_encryption_tag ? "true" : "false") << ","
+       << "\"encryptionTagHex\":\"" << (report.has_encryption_tag ? hexU32(report.encryption_tag) : "") << "\","
+       << "\"encryptionTagRawBytes\":\"" << (report.has_encryption_tag ? formatHex4(report.encryption_tag_bytes) : "") << "\","
+       << "\"encryptionTagValue\":" << static_cast<std::uint64_t>(report.encryption_tag) << ","
+       << "\"hasPspHeaderFields\":" << (report.has_psp_header_fields ? "true" : "false") << ","
+       << "\"pspModuleName\":\"" << escapeJson(report.psp_module_name) << "\","
+       << "\"pspModAttrHex\":\"" << hexU16(report.psp_mod_attr) << "\","
+       << "\"pspCompAttrHex\":\"" << hexU16(report.psp_comp_attr) << "\","
+       << "\"pspIsGzipCompressed\":" << ((report.psp_comp_attr & 0x0001u) != 0u ? "true" : "false") << ","
+       << "\"pspElfSize\":" << report.psp_elf_size << ","
+       << "\"pspFileSize\":" << report.psp_file_size << ","
+       << "\"pspCompSize\":" << report.psp_comp_size << ","
+       << "\"pspCompOffsetHex\":\"" << hexU32(report.psp_comp_offset) << "\","
+       << "\"pspBootEntryHex\":\"" << hexU32(report.psp_boot_entry) << "\","
+       << "\"pspModinfoOffsetHex\":\"" << hexU32(report.psp_modinfo_offset) << "\","
+       << "\"pspBssSize\":" << report.psp_bss_size << ","
+       << "\"pspDevkitVersionHex\":\"" << hexU32(report.psp_devkit_version) << "\","
+       << "\"pspDecryptModeHex\":\"" << hexU8(report.psp_decrypt_mode) << "\","
+       << "\"warnings\":[";
+    for (size_t i = 0; i < report.warnings.size(); ++i) {
+        if (i > 0) js << ",";
+        js << "\"" << escapeJson(report.warnings[i]) << "\"";
+    }
+    js << "],"
+       << "\"hexDump\":\"" << escapeJson(hexDump) << "\","
+       << "\"formattedReport\":\"" << escapeJson(formattedReport) << "\""
        << "}";
     return env->NewStringUTF(js.str().c_str());
 }

@@ -13,6 +13,7 @@ import com.example.data.DeviceSystemProbe
 import com.example.data.PspIsoInspector
 import com.example.data.SettingsRepository
 import com.example.model.DeviceEnvironmentInfo
+import com.example.model.EbootHeaderDiagnosticsModel
 import com.example.model.FpsTarget
 import com.example.model.FrameTelemetryModel
 import com.example.model.GpuCapabilitiesModel
@@ -45,6 +46,8 @@ data class LauncherUiState(
     val pspCompatibility: List<PspModuleStatusModel> = emptyList(),
     val isoResult: IsoInspectionResult? = null,
     val selectedIsoUri: Uri? = null,
+    val ebootDiagnostics: EbootHeaderDiagnosticsModel? = null,
+    val isInspectingEbootHeader: Boolean = false,
     val decryptedEbootName: String? = null,
     val decryptedEbootPath: String? = null,
     val isInspectingIso: Boolean = false,
@@ -240,9 +243,73 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }
-            _uiState.update { it.copy(isInspectingIso = true, selectedIsoUri = uri) }
+            _uiState.update {
+                it.copy(
+                    isInspectingIso = true,
+                    isInspectingEbootHeader = true,
+                    selectedIsoUri = uri
+                )
+            }
             val result = PspIsoInspector.inspectUri(app, uri)
-            _uiState.update { it.copy(isoResult = result, isInspectingIso = false) }
+            val displayName = result.fileName.takeIf { it.isNotBlank() }
+                ?: resolveDisplayName(app, uri)
+                ?: "ULUS-10509.iso"
+            val ebootDiag = inspectIsoEbootHeaderFromUri(app, uri, displayName)
+            _uiState.update {
+                it.copy(
+                    isoResult = result,
+                    ebootDiagnostics = ebootDiag,
+                    isInspectingIso = false,
+                    isInspectingEbootHeader = false
+                )
+            }
+        }
+    }
+
+    fun refreshEbootHeaderDiagnostics() {
+        val uri = _uiState.value.selectedIsoUri ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            _uiState.update { it.copy(isInspectingEbootHeader = true) }
+            val displayName = _uiState.value.isoResult?.fileName?.takeIf { it.isNotBlank() }
+                ?: resolveDisplayName(app, uri)
+                ?: "ULUS-10509.iso"
+            val ebootDiag = inspectIsoEbootHeaderFromUri(app, uri, displayName)
+            _uiState.update {
+                it.copy(
+                    ebootDiagnostics = ebootDiag,
+                    isInspectingEbootHeader = false
+                )
+            }
+        }
+    }
+
+    private fun inspectIsoEbootHeaderFromUri(
+        app: Application,
+        uri: Uri,
+        displayName: String
+    ): EbootHeaderDiagnosticsModel {
+        val isoCacheDir = File(app.cacheDir, "iso_cache").apply { mkdirs() }
+        val openResult = runCatching {
+            app.contentResolver.openFileDescriptor(uri, "r")
+        }
+        val pfd = openResult.getOrNull()
+            ?: return EbootHeaderDiagnosticsModel(
+                ok = false,
+                errorStage = "ISO_OPEN_FAILED",
+                errorMessage = "Failed to acquire ISO descriptor ($displayName): " +
+                    (openResult.exceptionOrNull()?.message
+                        ?: "ContentResolver returned a null file descriptor"),
+                isoDisplayName = displayName
+            )
+        // Pass the raw POSIX fd directly to IsoImage::from_fd (duplicates via fcntl(F_DUPFD_CLOEXEC)
+        // and reads up to 0x180 bytes via pread). Never reopens /proc/self/fd paths.
+        return pfd.use { descriptor ->
+            NativeBridge.inspectIsoEbootHeader(
+                discFd = descriptor.fd,
+                discDisplayName = displayName,
+                cacheDir = isoCacheDir.absolutePath
+            )
         }
     }
 

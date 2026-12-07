@@ -1,5 +1,6 @@
 // Unit tests for cooperative PSP kernel, savedata KIRK crypto/store, PSMF demuxer, and HLE.
 #include "psp_runtime/hle/hle_common.hpp"
+#include "psp_runtime/kernel/eboot_header_diagnostics.hpp"
 #include "psp_runtime/kernel/iso_image.hpp"
 #include "psp_runtime/kernel/kernel.hpp"
 #include "psp_runtime/movie/psmf_demuxer.hpp"
@@ -517,6 +518,259 @@ void test_iso_image_fd_operations() {
 #endif
 }
 
+void write_le16_buf(std::vector<std::uint8_t> &buf, std::size_t off, std::uint16_t value) {
+    buf[off + 0u] = static_cast<std::uint8_t>(value & 0xFFu);
+    buf[off + 1u] = static_cast<std::uint8_t>((value >> 8u) & 0xFFu);
+}
+
+std::vector<std::uint8_t> build_synthetic_iso_with_eboot(
+    const std::vector<std::uint8_t> *eboot_payload,
+    std::uint32_t eboot_lba_override = 22u,
+    std::uint32_t eboot_size_override = 0u) {
+    constexpr std::size_t kSec = pw::kernel::IsoImage::kSectorSize;
+    constexpr std::size_t kTotalSectors = 25u;
+    std::vector<std::uint8_t> img(kTotalSectors * kSec, 0u);
+
+    const std::size_t pvd = 16u * kSec;
+    img[pvd + 0u] = 0x01u;
+    std::memcpy(img.data() + pvd + 1u, "CD001", 5u);
+    img[pvd + 6u] = 0x01u;
+    img[pvd + 156u] = 34u;
+    write_le32_iso(img, pvd + 156u + 2u, 18u);
+    write_le32_iso(img, pvd + 156u + 10u, static_cast<std::uint32_t>(kSec));
+    img[pvd + 156u + 25u] = 0x02u;
+
+    std::size_t cur = 18u * kSec;
+    write_dir_entry(img, cur, std::string(1u, '\0'), 18u, static_cast<std::uint32_t>(kSec), true);
+    write_dir_entry(img, cur, std::string(1u, '\1'), 18u, static_cast<std::uint32_t>(kSec), true);
+    write_dir_entry(img, cur, "PSP_GAME", 19u, static_cast<std::uint32_t>(kSec), true);
+
+    cur = 19u * kSec;
+    write_dir_entry(img, cur, std::string(1u, '\0'), 19u, static_cast<std::uint32_t>(kSec), true);
+    write_dir_entry(img, cur, std::string(1u, '\1'), 18u, static_cast<std::uint32_t>(kSec), true);
+    write_dir_entry(img, cur, "SYSDIR", 20u, static_cast<std::uint32_t>(kSec), true);
+
+    cur = 20u * kSec;
+    write_dir_entry(img, cur, std::string(1u, '\0'), 20u, static_cast<std::uint32_t>(kSec), true);
+    write_dir_entry(img, cur, std::string(1u, '\1'), 19u, static_cast<std::uint32_t>(kSec), true);
+    if (eboot_payload != nullptr) {
+        const std::uint32_t declared_size =
+            (eboot_size_override != 0u) ? eboot_size_override : static_cast<std::uint32_t>(eboot_payload->size());
+        write_dir_entry(img, cur, "EBOOT.BIN;1", eboot_lba_override, declared_size, false);
+        if (eboot_lba_override < kTotalSectors) {
+            const std::size_t dst_off = static_cast<std::size_t>(eboot_lba_override) * kSec;
+            const std::size_t copy_len = std::min(eboot_payload->size(), img.size() - dst_off);
+            std::memcpy(img.data() + dst_off, eboot_payload->data(), copy_len);
+        }
+    }
+    return img;
+}
+
+void test_eboot_header_diagnostics() {
+    // 1. Build a legally clean synthetic ~PSP header (4096 bytes total) with known fields.
+    std::vector<std::uint8_t> synthetic_psp(4096u, 0u);
+    for (std::size_t i = 0u; i < synthetic_psp.size(); ++i) {
+        synthetic_psp[i] = static_cast<std::uint8_t>((i * 17u + 3u) & 0xFFu);
+    }
+    synthetic_psp[0] = 0x7Eu; // '~'
+    synthetic_psp[1] = 'P';
+    synthetic_psp[2] = 'S';
+    synthetic_psp[3] = 'P';
+    write_le16_buf(synthetic_psp, 0x04u, 0x1000u); // mod_attr
+    write_le16_buf(synthetic_psp, 0x06u, 0x0001u); // comp_attr (gzip bit 0 set)
+    std::fill(synthetic_psp.begin() + 0x0Au, synthetic_psp.begin() + 0x26u, 0u);
+    const char *mod_name = "SYNTHETIC_TEST_MOD";
+    std::memcpy(synthetic_psp.data() + 0x0Au, mod_name, std::strlen(mod_name));
+    write_le32_iso(synthetic_psp, 0x28u, 0x00120000u); // elf_size
+    write_le32_iso(synthetic_psp, 0x2Cu, 4096u);       // psp_size
+    write_le32_iso(synthetic_psp, 0x30u, 0x00000100u); // boot_entry
+    write_le32_iso(synthetic_psp, 0x34u, 0x00004000u); // modinfo_offset
+    write_le32_iso(synthetic_psp, 0x38u, 0x00020000u); // bss_size
+    write_le32_iso(synthetic_psp, 0x78u, 0x06020010u); // devkit_version
+    synthetic_psp[0x7Cu] = 0x02u;                      // decrypt_mode
+    write_le32_iso(synthetic_psp, 0xB0u, 4096u - pw::kernel::EbootHeaderReport::kPspHeaderSize); // comp_size
+    write_le32_iso(synthetic_psp, 0xB4u, 0x00000000u); // comp_offset
+    // Synthetic little-endian 4-byte encryption tag at 0xD0: 0xD91613F0 -> bytes F0 13 16 D9
+    write_le32_iso(synthetic_psp, 0xD0u, 0xD91613F0u);
+
+#if !defined(_WIN32)
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "pw_eboot_diag_unit_tests";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    auto write_and_open = [&](const std::string &name, const std::vector<std::uint8_t> &bytes) -> int {
+        const auto p = tmp_dir / name;
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        const int fd = ::open(p.c_str(), O_RDONLY);
+        assert(fd >= 0);
+        return fd;
+    };
+
+    // 1a. Inspect synthetic ~PSP EBOOT.BIN through IsoImage::from_fd; verify caller offset is preserved.
+    {
+        const auto iso_bytes = build_synthetic_iso_with_eboot(&synthetic_psp);
+        const int fd = write_and_open("synthetic_psp.iso", iso_bytes);
+        assert(::lseek(fd, 777, SEEK_SET) == 777);
+
+        const auto rep = pw::kernel::inspect_eboot_header_from_fd(fd, "synthetic_psp.iso");
+        assert(::lseek(fd, 0, SEEK_CUR) == 777);
+        ::close(fd);
+
+        assert(rep.ok);
+        assert(rep.error_stage.empty());
+        assert(rep.entry_found);
+        assert(rep.entry_lba == 22u);
+        assert(rep.total_size == 4096u);
+        assert(rep.bytes_read == pw::kernel::EbootHeaderReport::kHeaderDumpLength);
+        assert(rep.raw_header.size() == 0x180u);
+        assert(std::equal(rep.raw_header.begin(), rep.raw_header.end(), synthetic_psp.begin()));
+        assert(rep.has_magic);
+        assert(rep.magic_kind == pw::kernel::EbootMagicKind::EncryptedPsp);
+        assert(rep.has_encryption_tag);
+        assert(rep.encryption_tag == 0xD91613F0u);
+        assert(rep.encryption_tag_bytes[0] == 0xF0u && rep.encryption_tag_bytes[3] == 0xD9u);
+        assert(rep.has_psp_header_fields);
+        assert(rep.psp_module_name == "SYNTHETIC_TEST_MOD");
+        assert(rep.psp_mod_attr == 0x1000u);
+        assert(rep.psp_comp_attr == 0x0001u);
+        assert(rep.psp_elf_size == 0x00120000u);
+        assert(rep.psp_file_size == 4096u);
+        assert(rep.psp_comp_size == 4096u - 0x150u);
+        assert(rep.psp_boot_entry == 0x00000100u);
+        assert(rep.psp_modinfo_offset == 0x00004000u);
+        assert(rep.psp_bss_size == 0x00020000u);
+        assert(rep.psp_devkit_version == 0x06020010u);
+        assert(rep.psp_decrypt_mode == 0x02u);
+
+        const std::string text = pw::kernel::format_eboot_header_report_text(rep);
+        assert(text.find("0xD91613F0") != std::string::npos);
+        assert(text.find("PSP_PRX (~PSP)") != std::string::npos);
+        assert(text.find("SYNTHETIC_TEST_MOD") != std::string::npos);
+        assert(text.find("NOT IMPLEMENTED") != std::string::npos);
+        assert(text.find("0000:") != std::string::npos);
+        assert(text.find("0170:") != std::string::npos);
+    }
+
+    // 2. Inspect synthetic decrypted ELF EBOOT.BIN through IsoImage::from_fd.
+    {
+        std::vector<std::uint8_t> synthetic_elf(4096u, 0x42u);
+        synthetic_elf[0] = 0x7Fu;
+        synthetic_elf[1] = 'E';
+        synthetic_elf[2] = 'L';
+        synthetic_elf[3] = 'F';
+
+        const auto iso_bytes = build_synthetic_iso_with_eboot(&synthetic_elf);
+        const int fd = write_and_open("synthetic_elf.iso", iso_bytes);
+        const auto rep = pw::kernel::inspect_eboot_header_from_fd(fd, "synthetic_elf.iso");
+        ::close(fd);
+
+        assert(rep.ok);
+        assert(rep.magic_kind == pw::kernel::EbootMagicKind::Elf);
+        assert(!rep.has_encryption_tag);
+        assert(!rep.has_psp_header_fields);
+        assert(rep.total_size == 4096u);
+        assert(rep.bytes_read == 0x180u);
+        assert(std::equal(rep.raw_header.begin(), rep.raw_header.end(), synthetic_elf.begin()));
+    }
+
+    // 3. Error case: EBOOT.BIN missing from ISO.
+    {
+        const auto iso_bytes = build_synthetic_iso_with_eboot(nullptr);
+        const int fd = write_and_open("missing_eboot.iso", iso_bytes);
+        const auto rep = pw::kernel::inspect_eboot_header_from_fd(fd, "missing_eboot.iso");
+        ::close(fd);
+
+        assert(!rep.ok);
+        assert(rep.error_stage == "EBOOT_MISSING");
+        assert(!rep.entry_found);
+    }
+
+    // 4. Error case: ISO read failure (EBOOT LBA extends past end of ISO).
+    {
+        const auto iso_bytes = build_synthetic_iso_with_eboot(&synthetic_psp, 99u, 4096u);
+        const int fd = write_and_open("oob_eboot.iso", iso_bytes);
+        const auto rep = pw::kernel::inspect_eboot_header_from_fd(fd, "oob_eboot.iso");
+        ::close(fd);
+
+        assert(!rep.ok);
+        assert(rep.error_stage == "ISO_READ_FAILED");
+        assert(rep.entry_found);
+    }
+
+    // 5. Error case: invalid ISO descriptor (-1).
+    {
+        const auto rep = pw::kernel::inspect_eboot_header_from_fd(-1, "invalid_fd.iso");
+        assert(!rep.ok);
+        assert(rep.error_stage == "ISO_OPEN_FAILED");
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+#endif
+
+    // 6. Direct header parser edge cases: file too small, truncated ~PSP, invalid header, unknown magic.
+    {
+        const std::array<std::uint8_t, 2> tiny = {0x7Eu, 0x50u};
+        const auto rep = pw::kernel::parse_eboot_header_bytes(tiny, 2u);
+        assert(!rep.ok);
+        assert(rep.error_stage == "FILE_TOO_SMALL");
+        assert(!rep.has_magic);
+    }
+    {
+        // Truncated ~PSP with 0xE0 bytes: still recovers 0xD0 tag while flagging FILE_TOO_SMALL.
+        std::vector<std::uint8_t> trunc_psp(synthetic_psp.begin(), synthetic_psp.begin() + 0xE0);
+        const auto rep = pw::kernel::parse_eboot_header_bytes(trunc_psp, 0xE0u);
+        assert(!rep.ok);
+        assert(rep.error_stage == "FILE_TOO_SMALL");
+        assert(rep.magic_kind == pw::kernel::EbootMagicKind::EncryptedPsp);
+        assert(rep.has_encryption_tag);
+        assert(rep.encryption_tag == 0xD91613F0u);
+        assert(!rep.has_psp_header_fields);
+    }
+    {
+        // Truncated ~PSP with 0x40 bytes: tag unavailable.
+        std::vector<std::uint8_t> short_psp(synthetic_psp.begin(), synthetic_psp.begin() + 0x40);
+        const auto rep = pw::kernel::parse_eboot_header_bytes(short_psp, 0x40u);
+        assert(!rep.ok);
+        assert(rep.error_stage == "FILE_TOO_SMALL");
+        assert(!rep.has_encryption_tag);
+    }
+    {
+        // Invalid ~PSP header: declared psp_size exceeds total_size.
+        std::vector<std::uint8_t> bad_psp = synthetic_psp;
+        write_le32_iso(bad_psp, 0x2Cu, 999999u);
+        const auto rep = pw::kernel::parse_eboot_header_bytes(
+            std::span<const std::uint8_t>(bad_psp.data(), 0x180u), 4096u);
+        assert(!rep.ok);
+        assert(rep.error_stage == "INVALID_HEADER");
+        assert(rep.has_encryption_tag);
+    }
+    {
+        // Invalid ~PSP header: declared comp_size exceeds total_size.
+        std::vector<std::uint8_t> bad_comp = synthetic_psp;
+        write_le32_iso(bad_comp, 0xB0u, 999999u);
+        const auto rep = pw::kernel::parse_eboot_header_bytes(
+            std::span<const std::uint8_t>(bad_comp.data(), 0x180u), 4096u);
+        assert(!rep.ok);
+        assert(rep.error_stage == "INVALID_HEADER");
+    }
+    {
+        // Unsupported / unknown magic.
+        std::vector<std::uint8_t> bad_magic(0x180u, 0xABu);
+        bad_magic[0] = 'B';
+        bad_magic[1] = 'A';
+        bad_magic[2] = 'D';
+        bad_magic[3] = '!';
+        const auto rep = pw::kernel::parse_eboot_header_bytes(bad_magic, 0x180u);
+        assert(!rep.ok);
+        assert(rep.error_stage == "UNSUPPORTED_MAGIC");
+        assert(rep.has_magic);
+        assert(rep.magic_kind == pw::kernel::EbootMagicKind::Unknown);
+        assert(rep.raw_header.size() == 0x180u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -525,6 +779,7 @@ int main() {
     test_psmf_demuxer();
     test_kernel_memory_and_media();
     test_iso_image_fd_operations();
+    test_eboot_header_diagnostics();
     std::cout << "pw_psp_kernel_tests: all tests passed.\n";
     return 0;
 }

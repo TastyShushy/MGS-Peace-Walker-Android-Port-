@@ -36,6 +36,7 @@ add_library(pw_core STATIC
     psp_runtime/hle/hle_system_sync.cpp
     psp_runtime/hle/hle_threadman.cpp
     psp_runtime/hle/hle_utility.cpp
+    psp_runtime/kernel/eboot_header_diagnostics.cpp
     psp_runtime/kernel/iso_image.cpp
     psp_runtime/kernel/kernel.cpp
     psp_runtime/movie/avc_decoder.cpp

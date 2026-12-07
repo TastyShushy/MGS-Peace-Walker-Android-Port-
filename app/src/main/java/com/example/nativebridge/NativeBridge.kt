@@ -1,6 +1,7 @@
 package com.example.nativebridge
 
 import android.view.Surface
+import com.example.model.EbootHeaderDiagnosticsModel
 import com.example.model.FrameTelemetryModel
 import com.example.model.GpuCapabilitiesModel
 import com.example.model.PspModuleStatusModel
@@ -76,6 +77,12 @@ object NativeBridge {
     )
 
     private external fun nativeGetRuntimeStatusJson(handle: Long): String
+
+    private external fun nativeInspectIsoEbootHeaderJson(
+        discFd: Int,
+        discDisplayName: String,
+        cacheDir: String
+    ): String
 
     fun initEngine(): Long = if (isLoaded) nativeInitEngine() else 0L
 
@@ -294,6 +301,74 @@ object NativeBridge {
     fun translatePspAddress(virtualAddress: Long, extended64Mb: Boolean = true): Long {
         if (!isLoaded) return -1L
         return nativeTranslatePspAddress(virtualAddress, extended64Mb)
+    }
+
+    fun inspectIsoEbootHeader(
+        discFd: Int,
+        discDisplayName: String = "",
+        cacheDir: String = ""
+    ): EbootHeaderDiagnosticsModel {
+        if (!isLoaded) {
+            return EbootHeaderDiagnosticsModel(
+                ok = false,
+                errorStage = "NATIVE_UNAVAILABLE",
+                errorMessage = loadError ?: "Native library libpw_native is not loaded.",
+                isoDisplayName = discDisplayName
+            )
+        }
+        val raw = nativeInspectIsoEbootHeaderJson(discFd, discDisplayName, cacheDir)
+        return runCatching {
+            val json = JSONObject(raw)
+            val warnArr = json.optJSONArray("warnings") ?: JSONArray()
+            val warnings = buildList {
+                for (i in 0 until warnArr.length()) {
+                    add(warnArr.optString(i))
+                }
+            }
+            EbootHeaderDiagnosticsModel(
+                ok = json.optBoolean("ok", false),
+                errorStage = json.optString("errorStage", ""),
+                errorMessage = json.optString("errorMessage", ""),
+                isoDisplayName = json.optString("isoDisplayName", discDisplayName),
+                entryPath = json.optString("entryPath", "PSP_GAME/SYSDIR/EBOOT.BIN"),
+                entryFound = json.optBoolean("entryFound", false),
+                entryLba = json.optLong("entryLba", 0L),
+                totalSize = json.optLong("totalSize", 0L),
+                bytesRead = json.optInt("bytesRead", 0),
+                hasMagic = json.optBoolean("hasMagic", false),
+                magicHex = json.optString("magicHex", ""),
+                magicAscii = json.optString("magicAscii", ""),
+                magicKind = json.optString("magicKind", "UNKNOWN"),
+                hasEncryptionTag = json.optBoolean("hasEncryptionTag", false),
+                encryptionTagHex = json.optString("encryptionTagHex", ""),
+                encryptionTagRawBytes = json.optString("encryptionTagRawBytes", ""),
+                encryptionTagValue = json.optLong("encryptionTagValue", 0L),
+                hasPspHeaderFields = json.optBoolean("hasPspHeaderFields", false),
+                pspModuleName = json.optString("pspModuleName", ""),
+                pspModAttrHex = json.optString("pspModAttrHex", ""),
+                pspCompAttrHex = json.optString("pspCompAttrHex", ""),
+                pspIsGzipCompressed = json.optBoolean("pspIsGzipCompressed", false),
+                pspElfSize = json.optLong("pspElfSize", 0L),
+                pspFileSize = json.optLong("pspFileSize", 0L),
+                pspCompSize = json.optLong("pspCompSize", 0L),
+                pspCompOffsetHex = json.optString("pspCompOffsetHex", ""),
+                pspBootEntryHex = json.optString("pspBootEntryHex", ""),
+                pspModinfoOffsetHex = json.optString("pspModinfoOffsetHex", ""),
+                pspBssSize = json.optLong("pspBssSize", 0L),
+                pspDevkitVersionHex = json.optString("pspDevkitVersionHex", ""),
+                pspDecryptModeHex = json.optString("pspDecryptModeHex", ""),
+                warnings = warnings,
+                hexDump = json.optString("hexDump", ""),
+                formattedReport = json.optString("formattedReport", "")
+            )
+        }.getOrElse { err ->
+            EbootHeaderDiagnosticsModel(
+                ok = false,
+                errorStage = "DIAGNOSTIC_PARSE_ERROR",
+                errorMessage = "Failed to parse native EBOOT diagnostic JSON: ${err.message}",
+                isoDisplayName = discDisplayName
+            )
+        }
     }
 
     private fun fallbackCompatibilityTable(): List<PspModuleStatusModel> = listOf(

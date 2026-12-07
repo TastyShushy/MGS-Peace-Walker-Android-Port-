@@ -1,6 +1,15 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -8,37 +17,61 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.model.EbootHeaderDiagnosticsModel
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TacticalCard
 import com.example.ui.components.TelemetryRow
+import com.example.ui.theme.MonoFontFamily
 import com.example.viewmodel.LauncherUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DiagnosticsScreen(
     uiState: LauncherUiState,
+    onSelectIsoUri: (Uri) -> Unit = {},
+    onRefreshEbootHeader: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val tabs = listOf("GPU Probe", "PSP Runtime", "Phases & Licenses")
+    val tabs = listOf("GPU Probe", "EBOOT Header", "PSP Runtime", "Phases")
 
     Column(modifier = modifier.fillMaxSize()) {
         PrimaryTabRow(
@@ -49,7 +82,14 @@ fun DiagnosticsScreen(
                 Tab(
                     selected = selectedTab == idx,
                     onClick = { selectedTab = idx },
-                    text = { Text(title, style = MaterialTheme.typography.labelLarge) },
+                    text = {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     modifier = Modifier.testTag("diag_tab_$idx")
                 )
             }
@@ -65,8 +105,356 @@ fun DiagnosticsScreen(
         ) {
             when (selectedTab) {
                 0 -> GpuProbeTab(uiState)
-                1 -> PspRuntimeTab(uiState)
+                1 -> EbootHeaderTab(
+                    uiState = uiState,
+                    onSelectIsoUri = onSelectIsoUri,
+                    onRefreshEbootHeader = onRefreshEbootHeader
+                )
+                2 -> PspRuntimeTab(uiState)
                 else -> PhasesAndLicensesTab()
+            }
+        }
+    }
+}
+
+@Composable
+private fun EbootHeaderTab(
+    uiState: LauncherUiState,
+    onSelectIsoUri: (Uri) -> Unit,
+    onRefreshEbootHeader: () -> Unit
+) {
+    val context = LocalContext.current
+    var copiedFeedback by remember(uiState.ebootDiagnostics) { mutableStateOf(false) }
+
+    val isoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onSelectIsoUri(uri)
+        }
+    }
+
+    // Scope & read-only notice card
+    TacticalCard(accentBorder = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Default.Security,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "EBOOT.BIN Header Diagnostics (Read-Only)",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Reads up to 0x180 bytes (0x00..0x17F) of PSP_GAME/SYSDIR/EBOOT.BIN directly through the native ISO file descriptor (IsoImage::from_fd). EBOOT decryption is NOT implemented yet and the ISO is never modified.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { isoPickerLauncher.launch(arrayOf("*/*")) },
+                enabled = !uiState.isInspectingEbootHeader && !uiState.isInspectingIso,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("diag_select_iso_button"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FolderOpen,
+                    contentDescription = stringResource(R.string.cd_select_iso)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (uiState.selectedIsoUri == null) "Select ISO" else "Change ISO")
+            }
+
+            if (uiState.selectedIsoUri != null) {
+                OutlinedButton(
+                    onClick = onRefreshEbootHeader,
+                    enabled = !uiState.isInspectingEbootHeader && !uiState.isInspectingIso,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("diag_refresh_eboot_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    if (uiState.isInspectingEbootHeader) {
+                        CircularProgressIndicator(strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Scanning...")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = stringResource(R.string.cd_refresh_eboot_diag)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Re-inspect")
+                    }
+                }
+            }
+        }
+    }
+
+    val diag = uiState.ebootDiagnostics
+    if (diag == null) {
+        TacticalCard {
+            SectionHeader(title = "Awaiting ISO Selection")
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Select your user-supplied ULUS-10509 ISO above (or on the Game Data tab) to inspect PSP_GAME/SYSDIR/EBOOT.BIN, detect ~PSP vs ELF magic, read the little-endian encryption tag at 0xD0, and capture raw header bytes 0x00..0x17F.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        return
+    }
+
+    EbootReportSummaryCard(
+        diag = diag,
+        copiedFeedback = copiedFeedback,
+        onCopyReport = {
+            val textToCopy = diag.formattedReport.ifBlank { diag.hexDump }
+            if (textToCopy.isNotBlank()) {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("EBOOT.BIN Header Diagnostics", textToCopy))
+                copiedFeedback = true
+            }
+        }
+    )
+
+    if (diag.hasPspHeaderFields) {
+        TacticalCard {
+            SectionHeader(
+                title = "Verified ~PSP Header Fields",
+                trailingTag = "PSP_Header (0x150 B)"
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            TelemetryRow("Module Name (0x0A)", diag.pspModuleName.ifEmpty { "(empty)" })
+            TelemetryRow("Mod Attr (0x04)", diag.pspModAttrHex)
+            TelemetryRow(
+                "Comp Attr (0x06)",
+                "${diag.pspCompAttrHex} (${if (diag.pspIsGzipCompressed) "gzip bit0=1" else "bit0=0"})"
+            )
+            TelemetryRow(
+                "Declared ELF Size (0x28)",
+                "${diag.pspElfSize} B (0x%08X)".format(diag.pspElfSize)
+            )
+            TelemetryRow(
+                "Declared ~PSP Size (0x2C)",
+                "${diag.pspFileSize} B (0x%08X)".format(diag.pspFileSize)
+            )
+            TelemetryRow(
+                "Declared Comp Size (0xB0)",
+                "${diag.pspCompSize} B (0x%08X)".format(diag.pspCompSize)
+            )
+            TelemetryRow("Comp Offset (0xB4)", diag.pspCompOffsetHex)
+            TelemetryRow("Boot Entry (0x30)", diag.pspBootEntryHex)
+            TelemetryRow("ModInfo Offset (0x34)", diag.pspModinfoOffsetHex)
+            TelemetryRow(
+                "BSS Size (0x38)",
+                "${diag.pspBssSize} B (0x%08X)".format(diag.pspBssSize)
+            )
+            TelemetryRow("Devkit Version (0x78)", diag.pspDevkitVersionHex)
+            TelemetryRow("Decrypt Mode (0x7C)", diag.pspDecryptModeHex)
+        }
+    }
+
+    if (diag.hexDump.isNotBlank()) {
+        TacticalCard {
+            SectionHeader(
+                title = "Raw Header Bytes (0x00..0x17F)",
+                trailingTag = "${diag.bytesRead} bytes"
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            val hScroll = rememberScrollState()
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        MaterialTheme.colorScheme.background,
+                        RoundedCornerShape(8.dp)
+                    )
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant,
+                        RoundedCornerShape(8.dp)
+                    )
+                    .horizontalScroll(hScroll)
+                    .padding(10.dp)
+                    .testTag("eboot_hex_dump_box")
+            ) {
+                Text(
+                    text = diag.hexDump,
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EbootReportSummaryCard(
+    diag: EbootHeaderDiagnosticsModel,
+    copiedFeedback: Boolean,
+    onCopyReport: () -> Unit
+) {
+    val isPsp = diag.magicKind.startsWith("PSP_PRX")
+    val isElf = diag.magicKind.startsWith("ELF")
+    val statusLabel = when {
+        !diag.ok -> diag.errorStage.ifBlank { "ERROR" }
+        isPsp -> "~PSP ENCRYPTED"
+        isElf -> "DECRYPTED ELF"
+        else -> "INSPECTED"
+    }
+    val (pillBg, pillFg) = when {
+        !diag.ok -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.error
+        isElf -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.primary
+    }
+
+    TacticalCard(accentBorder = pillFg.copy(alpha = 0.65f)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SectionHeader(
+                title = "EBOOT.BIN Inspection Report",
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            StatusPill(
+                label = statusLabel,
+                containerColor = pillBg,
+                contentColor = pillFg,
+                modifier = Modifier.testTag("eboot_status_pill")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        if (diag.isoDisplayName.isNotBlank()) {
+            TelemetryRow("ISO Image", diag.isoDisplayName)
+        }
+        TelemetryRow("Entry Path", diag.entryPath)
+        TelemetryRow(
+            "Entry Found",
+            if (diag.entryFound) "Yes (LBA ${diag.entryLba})" else "No",
+            valueColor = if (diag.entryFound) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+        )
+        if (diag.entryFound) {
+            TelemetryRow(
+                "EBOOT.BIN Total Size",
+                "${diag.totalSize} B (%.2f KiB)".format(diag.totalSize / 1024.0)
+            )
+            TelemetryRow("Header Bytes Read", "${diag.bytesRead} / 384 B (0x00..0x17F)")
+        }
+        TelemetryRow(
+            "Magic (0x00..0x03)",
+            if (diag.hasMagic) "${diag.magicHex} ('${diag.magicAscii}')" else "Unavailable"
+        )
+        TelemetryRow(
+            "Detected Format",
+            if (diag.hasMagic) diag.magicKind else "Unavailable",
+            valueColor = when {
+                isElf -> MaterialTheme.colorScheme.secondary
+                isPsp -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.error
+            }
+        )
+        TelemetryRow(
+            label = "Encryption Tag (0xD0 LE)",
+            value = when {
+                diag.hasEncryptionTag -> "${diag.encryptionTagHex} (bytes: ${diag.encryptionTagRawBytes})"
+                isElf -> "N/A (unencrypted ELF)"
+                else -> "Unavailable"
+            },
+            valueColor = if (diag.hasEncryptionTag) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.testTag("eboot_encryption_tag_row")
+        )
+        TelemetryRow(
+            label = "Decryption Engine",
+            value = "Not Implemented (Diagnostics Only)",
+            valueColor = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (diag.errorMessage.isNotBlank()) {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = diag.errorMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
+        if (diag.warnings.isNotEmpty()) {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+            diag.warnings.forEach { warning ->
+                Row(
+                    modifier = Modifier.padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = warning,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+
+        if (diag.formattedReport.isNotBlank() || diag.hexDump.isNotBlank()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = onCopyReport,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("copy_eboot_report_button"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = stringResource(R.string.cd_copy_eboot_diag)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(if (copiedFeedback) "Diagnostic Report Copied" else "Copy Full Diagnostic Report")
             }
         }
     }

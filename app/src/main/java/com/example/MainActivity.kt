@@ -403,6 +403,10 @@ private fun DestinationHost(
             onApplyProfile = viewModel::applyProfile,
             onUpdateSettings = viewModel::updateSettings
         )
-        LauncherDestination.DIAGNOSTICS -> DiagnosticsScreen(uiState = uiState)
+        LauncherDestination.DIAGNOSTICS -> DiagnosticsScreen(
+            uiState = uiState,
+            onSelectIsoUri = viewModel::inspectIsoUri,
+            onRefreshEbootHeader = viewModel::refreshEbootHeaderDiagnostics
+        )
     }
 }
