@@ -1033,12 +1033,23 @@ void test_eboot_decryptor() {
         assert(res.prx_decrypt_return_code == -1);
     }
     {
+        // Tampering the PRX header SHA-1 must fail header verification across all PRX types (-3).
+        auto tampered_header = synthetic_prx;
+        tampered_header[0x12Cu] ^= 0xFFu;
+        const auto res = pw::kernel::decrypt_eboot_prx_bytes(tampered_header, "tampered_header.prx");
+        assert(!res.ok);
+        assert(res.status_code == "PRX_DECRYPT_FAILED");
+        assert(res.prx_decrypt_return_code == -3);
+    }
+    {
+        // Tampering the encrypted payload breaks Type 2 CMAC; even if pspDecryptPRX() falls through
+        // to Type 6 (where libkirk skips ECDSA by default), ELF magic verification must reject it.
         auto tampered_payload = synthetic_prx;
         tampered_payload[0x150u] ^= 0xFFu;
         const auto res = pw::kernel::decrypt_eboot_prx_bytes(tampered_payload, "tampered.prx");
         assert(!res.ok);
-        assert(res.status_code == "PRX_DECRYPT_FAILED");
-        assert(res.prx_decrypt_return_code == -4);
+        assert(!res.valid_elf_magic);
+        assert(res.status_code == "INVALID_ELF_MAGIC" || res.status_code == "PRX_DECRYPT_FAILED");
     }
 
 #if !defined(_WIN32)
