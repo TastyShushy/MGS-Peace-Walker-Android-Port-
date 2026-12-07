@@ -87,6 +87,10 @@ struct FrameTelemetry {
     double minFrameTimeMs = 0.0;
     double maxFrameTimeMs = 0.0;
     uint64_t totalFrames = 0;
+    uint64_t pspFramesPresented = 0;
+    uint64_t lastPresentedGuestSeq = 0;
+    bool presentingGuestFrame = false;
+    bool runtimeActive = false;
     int32_t internalWidth = 0;
     int32_t internalHeight = 0;
     int32_t outputWidth = 0;
@@ -94,6 +98,8 @@ struct FrameTelemetry {
     float currentDynamicScale = 1.0f;
     bool gpuTimingAvailable = false;
     std::string framePacingMode = "Uninitialized";
+    std::string textureUploadStatus = "Not uploaded";
+    std::string lastRenderError;
     std::string statusMessage = "Idle";
 };
 

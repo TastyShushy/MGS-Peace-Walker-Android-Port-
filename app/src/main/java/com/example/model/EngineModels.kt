@@ -128,6 +128,10 @@ data class FrameTelemetryModel(
     val minFrameTimeMs: Double = 0.0,
     val maxFrameTimeMs: Double = 0.0,
     val totalFrames: Long = 0L,
+    val pspFramesPresented: Long = 0L,
+    val lastPresentedGuestSeq: Long = 0L,
+    val presentingGuestFrame: Boolean = false,
+    val runtimeActive: Boolean = false,
     val internalWidth: Int = 0,
     val internalHeight: Int = 0,
     val outputWidth: Int = 0,
@@ -135,6 +139,8 @@ data class FrameTelemetryModel(
     val dynamicScale: Float = 1.0f,
     val gpuTimingAvailable: Boolean = false,
     val framePacingMode: String = "Uninitialized",
+    val textureUploadStatus: String = "Not uploaded",
+    val lastRenderError: String = "",
     val statusMessage: String = "Attach renderer surface to begin"
 )
 
@@ -204,12 +210,31 @@ data class RuntimeSessionStatusModel(
     val stubbedImports: Int = 0,
     val vblankCount: Long = 0L,
     val presentedFrames: Long = 0L,
+    val pspFramesProduced: Long = 0L,
+    val geListExecutions: Long = 0L,
     val geDrawCalls: Long = 0L,
+    val geBlockTransfers: Long = 0L,
+    val geUnhandledCommands: Long = 0L,
+    val fbWidth: Int = 0,
+    val fbHeight: Int = 0,
+    val fbStride: Int = 0,
+    val fbPixelFormat: Int = 0,
+    val fbAddressHex: String = "0x00000000",
     val dispatchCount: Long = 0L,
+    val lastGeError: String = "",
     val statusMessage: String = "Runtime idle — select a decrypted ULUS-10509 EBOOT.ELF or unencrypted ISO to boot"
 ) {
     val isRunning: Boolean
         get() = state == "RUNNING" || state == "READY"
+
+    val fbPixelFormatName: String
+        get() = when (fbPixelFormat) {
+            0 -> "RGB565"
+            1 -> "RGBA5551"
+            2 -> "RGBA4444"
+            3 -> "RGBA8888"
+            else -> "FMT($fbPixelFormat)"
+        }
 }
 
 data class LauncherSettings(

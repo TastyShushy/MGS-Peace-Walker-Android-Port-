@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -60,6 +62,7 @@ struct MediaState {
     std::int32_t next_ge_list{1};
     std::map<std::int32_t, GeCallback> ge_callbacks;
     std::map<std::int32_t, GeList> ge_lists;
+    bool display_fb_dirty{false};
     std::array<AudioChannel, 8> audio_channels{};
     AudioChannel src_channel{};
     std::vector<std::int16_t> sas_buffer;
@@ -75,9 +78,41 @@ HostInputState g_input{};
 FramePresentHook g_frame_present_hook;
 GeDrawHook g_ge_draw_hook;
 
+std::atomic<std::uint64_t> g_ge_list_submissions{0u};
+std::atomic<std::uint64_t> g_ge_list_executions{0u};
+std::atomic<std::uint64_t> g_ge_draw_calls{0u};
+std::atomic<std::uint64_t> g_ge_block_transfers{0u};
+std::atomic<std::uint64_t> g_ge_unhandled_commands{0u};
+std::mutex g_ge_error_mutex;
+std::string g_last_ge_error;
+
+void set_last_ge_error_internal(std::string_view err) {
+    std::lock_guard<std::mutex> lock(g_ge_error_mutex);
+    g_last_ge_error.assign(err.begin(), err.end());
+}
+
+[[nodiscard]] bool targets_active_display_fb(std::uint32_t write_addr, const FramePresentInfo &display) noexcept {
+    if (display.framebuffer == 0u || write_addr == 0u) return false;
+    const std::uint32_t fb_canon = GuestMemory::canonical(display.framebuffer);
+    const std::uint32_t wr_canon = GuestMemory::canonical(write_addr);
+    const std::uint32_t bpp = (display.pixel_format == 3u) ? 4u : 2u;
+    const std::uint32_t stride = std::max<std::uint32_t>(display.buffer_width, std::max<std::uint32_t>(display.width, 480u));
+    const std::uint32_t height = std::max<std::uint32_t>(display.height, 272u);
+    const std::uint32_t fb_bytes = stride * height * bpp;
+    return wr_canon >= fb_canon && wr_canon < (fb_canon + fb_bytes);
+}
+
+void flush_dirty_display_fb(Runtime &rt) {
+    auto &m = media();
+    if (!m.display_fb_dirty || m.display.framebuffer == 0u || !g_frame_present_hook) return;
+    m.display_fb_dirty = false;
+    g_frame_present_hook(rt, m.display);
+}
+
 void apply_ge_block_transfer(GuestMemory &memory, const pw::gpu::BlockTransfer &xfer) {
     if (xfer.width == 0u || xfer.height == 0u || xfer.bytes_per_pixel == 0u) return;
     const std::size_t row_bytes = static_cast<std::size_t>(xfer.width) * xfer.bytes_per_pixel;
+    bool copied_any = false;
     for (std::uint32_t row = 0u; row < xfer.height; ++row) {
         const std::uint32_t src_addr = xfer.source +
             ((xfer.source_y + row) * xfer.source_stride + xfer.source_x) * xfer.bytes_per_pixel;
@@ -85,16 +120,47 @@ void apply_ge_block_transfer(GuestMemory &memory, const pw::gpu::BlockTransfer &
             ((xfer.destination_y + row) * xfer.destination_stride + xfer.destination_x) * xfer.bytes_per_pixel;
         auto *src = memory.raw_pointer(src_addr, row_bytes);
         auto *dst = memory.raw_pointer(dst_addr, row_bytes);
-        if (src != nullptr && dst != nullptr) std::memmove(dst, src, row_bytes);
+        if (src != nullptr && dst != nullptr) {
+            std::memmove(dst, src, row_bytes);
+            copied_any = true;
+        }
+    }
+    if (copied_any) {
+        g_ge_block_transfers.fetch_add(1u, std::memory_order_relaxed);
+        if (targets_active_display_fb(xfer.destination, media().display)) {
+            media().display_fb_dirty = true;
+        }
+    } else {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf),
+                      "GE block transfer out of bounds (src=0x%08X dst=0x%08X %ux%u)",
+                      xfer.source, xfer.destination, xfer.width, xfer.height);
+        set_last_ge_error_internal(buf);
     }
 }
 
 void execute_ge_list(Runtime &rt, GeList &list) {
     if (list.finished || list.pc == 0u) return;
+    if (list.stall != 0u && GuestMemory::canonical(list.pc) == GuestMemory::canonical(list.stall)) {
+        return;
+    }
+    if (!rt.memory().contains(list.pc, 4u)) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "GE display-list PC 0x%08X outside PSP memory", list.pc);
+        set_last_ge_error_internal(buf);
+        list.finished = true;
+        return;
+    }
+
     auto &state = media();
+    g_ge_list_executions.fetch_add(1u, std::memory_order_relaxed);
 
     state.ge.set_draw_sink([&rt](const pw::gpu::DrawCall &call) {
+        g_ge_draw_calls.fetch_add(1u, std::memory_order_relaxed);
         if (g_ge_draw_hook) g_ge_draw_hook(call, rt.memory());
+        if (targets_active_display_fb(call.target.color_address, media().display)) {
+            media().display_fb_dirty = true;
+        }
     });
     state.ge.set_transfer_sink([&rt](const pw::gpu::BlockTransfer &xfer) {
         apply_ge_block_transfer(rt.memory(), xfer);
@@ -112,6 +178,7 @@ void execute_ge_list(Runtime &rt, GeList &list) {
     bool finished = false;
     list.pc = state.ge.execute(rt.memory(), list.pc, list.stall, finished);
     list.finished = finished;
+    g_ge_unhandled_commands.store(state.ge.unhandled_command_count(), std::memory_order_relaxed);
 
     if (finished) {
         auto it = state.ge_callbacks.find(list.callback_id);
@@ -177,10 +244,34 @@ void set_ge_draw_hook(GeDrawHook hook) {
     g_ge_draw_hook = std::move(hook);
 }
 
+void record_ge_error(std::string_view error) {
+    set_last_ge_error_internal(error);
+}
+
+GeRuntimeMetrics get_ge_runtime_metrics() {
+    GeRuntimeMetrics out{};
+    out.ge_list_submissions = g_ge_list_submissions.load(std::memory_order_relaxed);
+    out.ge_list_executions = g_ge_list_executions.load(std::memory_order_relaxed);
+    out.ge_draw_calls = g_ge_draw_calls.load(std::memory_order_relaxed);
+    out.ge_block_transfers = g_ge_block_transfers.load(std::memory_order_relaxed);
+    out.ge_unhandled_commands = g_ge_unhandled_commands.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_ge_error_mutex);
+        out.last_ge_error = g_last_ge_error;
+    }
+    return out;
+}
+
 void reset_media_state() {
     media() = MediaState{};
     g_frame_present_hook = {};
     g_ge_draw_hook = {};
+    g_ge_list_submissions.store(0u, std::memory_order_relaxed);
+    g_ge_list_executions.store(0u, std::memory_order_relaxed);
+    g_ge_draw_calls.store(0u, std::memory_order_relaxed);
+    g_ge_block_transfers.store(0u, std::memory_order_relaxed);
+    g_ge_unhandled_commands.store(0u, std::memory_order_relaxed);
+    set_last_ge_error_internal({});
     set_host_input(HostInputState{});
 }
 
@@ -196,12 +287,16 @@ void register_media(HleRegistrar &hle) {
     });
 
     hle.try_add("sceDisplay", "sceDisplaySetFrameBuf", [](Runtime &rt, AllegrexContext &ctx) {
-        auto &d = media().display;
+        auto &m = media();
+        auto &d = m.display;
         d.framebuffer = arg(ctx, 0);
         const std::uint32_t bw = arg(ctx, 1);
         if (bw != 0u) d.buffer_width = bw;
         d.pixel_format = arg(ctx, 2);
-        if (g_frame_present_hook) g_frame_present_hook(rt, d);
+        m.display_fb_dirty = false;
+        if (d.framebuffer != 0u && g_frame_present_hook) {
+            g_frame_present_hook(rt, d);
+        }
         finish_hle(ctx, 0u);
     });
 
@@ -213,7 +308,8 @@ void register_media(HleRegistrar &hle) {
         finish_hle(ctx, 0u);
     });
 
-    auto wait_vblank = [](Runtime &, AllegrexContext &ctx) {
+    auto wait_vblank = [](Runtime &rt, AllegrexContext &ctx) {
+        flush_dirty_display_fb(rt);
         WaitState wait{};
         wait.type = WaitType::VBlank;
         kernel().block(ctx, wait, 0u);
@@ -294,6 +390,7 @@ void register_media(HleRegistrar &hle) {
 
     auto enqueue_list = [](Runtime &rt, AllegrexContext &ctx) {
         auto &m = media();
+        g_ge_list_submissions.fetch_add(1u, std::memory_order_relaxed);
         const std::int32_t id = m.next_ge_list++;
         GeList list{};
         list.pc = arg(ctx, 0);
@@ -339,6 +436,7 @@ void register_media(HleRegistrar &hle) {
             }
         }
         m.ge_lists.clear();
+        flush_dirty_display_fb(rt);
         finish_hle(ctx, 0u);
     });
 

@@ -127,6 +127,14 @@ fun RendererTestScreen(
                     }
                 }
             }
+            if (uiState.runtimeStatus.isRunning && !uiState.telemetry.presentingGuestFrame) {
+                ViewportWaitingBadge(
+                    uiState = uiState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(16.dp)
+                )
+            }
         }
         return
     }
@@ -146,7 +154,11 @@ fun RendererTestScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Vulkan / OpenGL ES Testbed",
+                    text = if (uiState.runtimeStatus.isRunning) {
+                        "Peace Walker Viewport"
+                    } else {
+                        "Peace Walker Viewport (Idle Testbed)"
+                    },
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Text(
@@ -209,8 +221,19 @@ fun RendererTestScreen(
                             .padding(8.dp)
                     )
                 }
+                if (uiState.runtimeStatus.isRunning && !uiState.telemetry.presentingGuestFrame) {
+                    ViewportWaitingBadge(
+                        uiState = uiState,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(8.dp)
+                    )
+                }
             }
         }
+
+        // PSP GE & Framebuffer Pipeline Diagnostics (Honest live counters)
+        PspGePipelineCard(uiState = uiState)
 
         // Live Backend Switcher
         TacticalCard {
@@ -306,7 +329,10 @@ fun RendererTestScreen(
             TelemetryRow("Internal Render Target", "${uiState.telemetry.internalWidth} x ${uiState.telemetry.internalHeight}")
             TelemetryRow("Surface Output", "${uiState.telemetry.outputWidth} x ${uiState.telemetry.outputHeight}")
             TelemetryRow("Pacing Mode", uiState.telemetry.framePacingMode)
-            TelemetryRow("Guest VRAM Frames", "${uiState.runtimeStatus.presentedFrames} (${uiState.runtimeStatus.geDrawCalls} GE draws)")
+            TelemetryRow(
+                "PSP Frames (Produced / Presented)",
+                "${uiState.runtimeStatus.pspFramesProduced} / ${uiState.telemetry.pspFramesPresented}"
+            )
         }
 
         // Guest Runtime Session Status & Quick Control
@@ -361,6 +387,114 @@ fun RendererTestScreen(
                 Text(if (uiState.runtimeStatus.isRunning) "Stop Guest Runtime" else "Start Guest Runtime")
             }
         }
+    }
+}
+
+@Composable
+private fun ViewportWaitingBadge(
+    uiState: LauncherUiState,
+    modifier: Modifier = Modifier
+) {
+    val combinedError = listOf(uiState.telemetry.lastRenderError, uiState.runtimeStatus.lastGeError)
+        .filter { it.isNotBlank() }
+        .joinToString(" | ")
+    val message = if (combinedError.isNotBlank()) {
+        "Render / GE error: $combinedError"
+    } else {
+        "Runtime active (GE lists: ${uiState.runtimeStatus.geListExecutions}, draws: ${uiState.runtimeStatus.geDrawCalls}) — awaiting first PSP framebuffer"
+    }
+    Surface(
+        modifier = modifier.testTag("viewport_waiting_badge"),
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.background.copy(alpha = 0.85f),
+        border = BorderStroke(
+            1.dp,
+            if (combinedError.isNotBlank()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline
+        )
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (combinedError.isNotBlank()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun PspGePipelineCard(uiState: LauncherUiState) {
+    val rs = uiState.runtimeStatus
+    val tel = uiState.telemetry
+    val (pillLabel, pillBg, pillFg) = when {
+        tel.presentingGuestFrame -> Triple(
+            "PRESENTING PSP",
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.secondary
+        )
+        rs.isRunning -> Triple(
+            "AWAITING FB",
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.primary
+        )
+        else -> Triple(
+            "TESTBED IDLE",
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+    val fbSummary = if (rs.fbWidth > 0 && rs.fbHeight > 0) {
+        "${rs.fbWidth} x ${rs.fbHeight} (stride ${rs.fbStride}, ${rs.fbPixelFormatName} @ ${rs.fbAddressHex})"
+    } else {
+        "Not configured (0 x 0)"
+    }
+    val combinedError = listOf(
+        rs.lastGeError.takeIf { it.isNotBlank() }?.let { "GE: $it" },
+        tel.lastRenderError.takeIf { it.isNotBlank() }?.let { "Render: $it" }
+    ).filterNotNull().joinToString(" | ")
+
+    TacticalCard(
+        accentBorder = if (combinedError.isNotBlank()) {
+            MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
+        } else {
+            pillFg.copy(alpha = 0.55f)
+        },
+        modifier = Modifier.testTag("psp_ge_pipeline_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SectionHeader(title = "PSP GE & Framebuffer Pipeline", modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(8.dp))
+            StatusPill(
+                label = pillLabel,
+                containerColor = pillBg,
+                contentColor = pillFg,
+                modifier = Modifier.testTag("psp_pipeline_status_pill")
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        TelemetryRow(
+            "GE Display-List Executions",
+            "${rs.geListExecutions} (${rs.geDrawCalls} draws, ${rs.geBlockTransfers} xfers)"
+        )
+        TelemetryRow("PSP Framebuffer Dimensions", fbSummary)
+        TelemetryRow("PSP Frames Produced", "${rs.pspFramesProduced}")
+        TelemetryRow("PSP Frames Presented", "${tel.pspFramesPresented}")
+        TelemetryRow(
+            "Vulkan / GLES Upload Status",
+            tel.textureUploadStatus.ifBlank { "Not uploaded" }
+        )
+        TelemetryRow(
+            "Last GE / Render Error",
+            combinedError.ifBlank { "None" },
+            valueColor = if (combinedError.isNotBlank()) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+        )
     }
 }
 

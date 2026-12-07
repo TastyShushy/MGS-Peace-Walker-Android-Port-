@@ -25,10 +25,15 @@ public:
         const RenderConfig& config,
         FrameTelemetry& telemetry
     ) override;
+    bool presentWaitingFrame(
+        const RenderConfig& config,
+        FrameTelemetry& telemetry
+    ) override;
     bool presentRgbaFrame(
         const uint32_t* rgbaPixels,
         int32_t width,
         int32_t height,
+        uint64_t frameSequence,
         const RenderConfig& config,
         FrameTelemetry& telemetry
     ) override;
@@ -75,6 +80,7 @@ private:
     VkFence inFlightFence_ = VK_NULL_HANDLE;
 
     bool swapchainSupportsTransferDst_ = false;
+    bool supportsLinearBlit_ = true;
     VkBuffer stagingBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory stagingBufferMem_ = VK_NULL_HANDLE;
     void* stagingMapped_ = nullptr;
@@ -82,6 +88,8 @@ private:
     VkDeviceMemory stagingImageMem_ = VK_NULL_HANDLE;
     int32_t stagingWidth_ = 0;
     int32_t stagingHeight_ = 0;
+    bool stagingImageInitialized_ = false;
+    uint64_t lastUploadedSequence_ = 0;
 
     bool initialized_ = false;
 
@@ -94,6 +102,7 @@ private:
     PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties_ = nullptr;
     PFN_vkGetPhysicalDeviceFeatures vkGetPhysicalDeviceFeatures_ = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties_ = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties_ = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties_ = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties_ = nullptr;
     PFN_vkCreateDevice vkCreateDevice_ = nullptr;

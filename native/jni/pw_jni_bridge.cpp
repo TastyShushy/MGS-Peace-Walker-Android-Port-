@@ -176,6 +176,10 @@ Java_com_example_nativebridge_NativeBridge_nativeGetTelemetryJson(JNIEnv* env, j
        << "\"minFrameTimeMs\":" << t.minFrameTimeMs << ","
        << "\"maxFrameTimeMs\":" << t.maxFrameTimeMs << ","
        << "\"totalFrames\":" << t.totalFrames << ","
+       << "\"pspFramesPresented\":" << t.pspFramesPresented << ","
+       << "\"lastPresentedGuestSeq\":" << t.lastPresentedGuestSeq << ","
+       << "\"presentingGuestFrame\":" << (t.presentingGuestFrame ? "true" : "false") << ","
+       << "\"runtimeActive\":" << (t.runtimeActive ? "true" : "false") << ","
        << "\"internalWidth\":" << t.internalWidth << ","
        << "\"internalHeight\":" << t.internalHeight << ","
        << "\"outputWidth\":" << t.outputWidth << ","
@@ -183,6 +187,8 @@ Java_com_example_nativebridge_NativeBridge_nativeGetTelemetryJson(JNIEnv* env, j
        << "\"dynamicScale\":" << t.currentDynamicScale << ","
        << "\"gpuTimingAvailable\":" << (t.gpuTimingAvailable ? "true" : "false") << ","
        << "\"framePacingMode\":\"" << escapeJson(t.framePacingMode) << "\","
+       << "\"textureUploadStatus\":\"" << escapeJson(t.textureUploadStatus) << "\","
+       << "\"lastRenderError\":\"" << escapeJson(t.lastRenderError) << "\","
        << "\"statusMessage\":\"" << escapeJson(t.statusMessage) << "\""
        << "}";
     return env->NewStringUTF(js.str().c_str());
@@ -314,6 +320,8 @@ Java_com_example_nativebridge_NativeBridge_nativeGetRuntimeStatusJson(
 
     char hexBuf[16];
     snprintf(hexBuf, sizeof(hexBuf), "0x%08X", st.entryAddress);
+    char fbAddrBuf[16];
+    snprintf(fbAddrBuf, sizeof(fbAddrBuf), "0x%08X", st.fbAddress);
 
     std::ostringstream js;
     js << "{"
@@ -326,8 +334,18 @@ Java_com_example_nativebridge_NativeBridge_nativeGetRuntimeStatusJson(
        << "\"stubbedImports\":" << st.stubbedImports << ","
        << "\"vblankCount\":" << st.vblankCount << ","
        << "\"presentedFrames\":" << st.presentedFrames << ","
+       << "\"pspFramesProduced\":" << st.pspFramesProduced << ","
+       << "\"geListExecutions\":" << st.geListExecutions << ","
        << "\"geDrawCalls\":" << st.geDrawCalls << ","
+       << "\"geBlockTransfers\":" << st.geBlockTransfers << ","
+       << "\"geUnhandledCommands\":" << st.geUnhandledCommands << ","
+       << "\"fbWidth\":" << st.fbWidth << ","
+       << "\"fbHeight\":" << st.fbHeight << ","
+       << "\"fbStride\":" << st.fbStride << ","
+       << "\"fbPixelFormat\":" << st.fbPixelFormat << ","
+       << "\"fbAddressHex\":\"" << fbAddrBuf << "\","
        << "\"dispatchCount\":" << st.dispatchCount << ","
+       << "\"lastGeError\":\"" << escapeJson(st.lastGeError) << "\","
        << "\"statusMessage\":\"" << escapeJson(st.statusMessage) << "\""
        << "}";
     return env->NewStringUTF(js.str().c_str());

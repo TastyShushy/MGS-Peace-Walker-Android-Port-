@@ -35,6 +35,7 @@ add_library(pw_core STATIC
     graphics/ge/frame_interpolation.cpp
     graphics/ge/frame_pacing.cpp
     graphics/ge/ge_pipeline_state.cpp
+    graphics/ge/ge_software_rasterizer.cpp
     graphics/ge/ge_state.cpp
     graphics/ge/mmpx.cpp
     graphics/ge/texture_decode.cpp

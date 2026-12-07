@@ -1,5 +1,6 @@
 #pragma once
 
+#include "graphics/ge/ge_software_rasterizer.hpp"
 #include "platform/android_audio.hpp"
 
 #include <atomic>
@@ -39,14 +40,25 @@ struct RuntimeSessionStatus {
     std::size_t stubbedImports{0u};
     std::uint64_t vblankCount{0u};
     std::uint64_t presentedFrames{0u};
+    std::uint64_t pspFramesProduced{0u};
+    std::uint64_t geListExecutions{0u};
     std::uint64_t geDrawCalls{0u};
+    std::uint64_t geBlockTransfers{0u};
+    std::uint64_t geUnhandledCommands{0u};
+    std::uint32_t fbWidth{0u};
+    std::uint32_t fbHeight{0u};
+    std::uint32_t fbStride{0u};
+    std::uint32_t fbPixelFormat{0u};
+    std::uint32_t fbAddress{0u};
     std::uint64_t dispatchCount{0u};
+    std::string lastGeError;
     std::string statusMessage{"Runtime idle"};
 };
 
 // Manages a live Peace Walker (ULUS-10509) PSP runtime session:
 // - Loads decrypted EBOOT.ELF (either direct file path or from an unencrypted ISO)
 // - Installs the cooperative PSP kernel and full Peace Walker HLE suite
+// - Rasterizes PSP GE display-list DrawCalls into guest EDRAM (VRAM)
 // - Converts guest sceDisplay VRAM framebuffers to RGBA8888 for the GPU backend
 // - Bridges Android touch/gamepad input and AAudio 44.1 kHz stereo playback
 class PeaceWalkerRuntimeSession {
@@ -58,14 +70,6 @@ public:
     PeaceWalkerRuntimeSession &operator=(const PeaceWalkerRuntimeSession &) = delete;
 
     // Starts the Peace Walker runtime session on a background cooperative-kernel thread.
-    // discFd:          POSIX file descriptor for the user-supplied ULUS-10509 .iso (-1 if none);
-    //                  duplicated natively via fcntl(F_DUPFD_CLOEXEC) and read with pread().
-    // discDisplayName: human-readable ISO filename for diagnostics.
-    // discImagePath:   optional direct filesystem path fallback (used only when discFd < 0).
-    // ebootElfPath:    optional path to a decrypted EBOOT.ELF (if empty, reads PSP_GAME/SYSDIR/EBOOT.BIN from ISO).
-    // memoryStickDir:  writable directory for ms0/PSP/SAVEDATA/.
-    // nidsCsvPath:     optional path to nids.csv extracted from APK assets.
-    // cacheDir:        writable directory for disk-backed fallback if discFd is non-seekable.
     bool start(
         int discFd,
         const std::string &discDisplayName,
@@ -87,13 +91,14 @@ public:
     void setPaused(bool paused);
 
     // Copies the latest guest VRAM framebuffer (converted to RGBA8888) if at least one
-    // frame has been presented via sceDisplaySetFrameBuf. Returns true if a frame is available.
+    // frame has been produced via sceDisplaySetFrameBuf / GE. Returns true if a frame is available.
     bool copyLatestFramebuffer(
         std::vector<std::uint32_t> &outRgba,
         std::uint32_t &outWidth,
         std::uint32_t &outHeight,
         std::uint64_t &outSequence) const;
 
+    [[nodiscard]] bool isActive() const;
     [[nodiscard]] RuntimeSessionStatus getStatus() const;
 
 private:
@@ -106,12 +111,16 @@ private:
     std::vector<std::uint32_t> framebufferRgba_;
     std::uint32_t fbWidth_{0u};
     std::uint32_t fbHeight_{0u};
+    std::uint32_t fbStride_{0u};
+    std::uint32_t fbPixelFormat_{0u};
+    std::uint32_t fbAddress_{0u};
     std::uint64_t fbSequence_{0u};
 
     std::atomic<uint64_t> geDrawCalls_{0u};
     std::atomic<uint64_t> presentedFrames_{0u};
     std::atomic<bool> stopRequested_{false};
 
+    pw::gpu::GeSoftwareRasterizer rasterizer_;
     std::unique_ptr<psprecomp::Runtime> runtime_;
     pw::platform::AndroidAudioOutput audioOutput_;
     std::thread guestThread_;

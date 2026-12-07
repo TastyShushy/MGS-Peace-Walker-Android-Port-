@@ -679,6 +679,75 @@ private fun GpuProbeTab(uiState: LauncherUiState) {
 
 @Composable
 private fun PspRuntimeTab(uiState: LauncherUiState) {
+    val rs = uiState.runtimeStatus
+    val tel = uiState.telemetry
+    val fbSummary = if (rs.fbWidth > 0 && rs.fbHeight > 0) {
+        "${rs.fbWidth} x ${rs.fbHeight} (stride ${rs.fbStride}, ${rs.fbPixelFormatName} @ ${rs.fbAddressHex})"
+    } else {
+        "Not configured (0 x 0)"
+    }
+    val combinedError = listOf(
+        rs.lastGeError.takeIf { it.isNotBlank() }?.let { "GE: $it" },
+        tel.lastRenderError.takeIf { it.isNotBlank() }?.let { "Render: $it" }
+    ).filterNotNull().joinToString(" | ")
+    val (pillLabel, pillBg, pillFg) = when {
+        tel.presentingGuestFrame -> Triple(
+            "PRESENTING PSP",
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.secondary
+        )
+        rs.isRunning -> Triple(
+            "AWAITING FB",
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.primary
+        )
+        else -> Triple(
+            rs.state,
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+
+    TacticalCard(
+        accentBorder = if (combinedError.isNotBlank()) {
+            MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
+        } else {
+            pillFg.copy(alpha = 0.55f)
+        },
+        modifier = Modifier.testTag("diag_psp_ge_pipeline_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SectionHeader(title = "Live PSP GE & Framebuffer Pipeline", modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(8.dp))
+            StatusPill(label = pillLabel, containerColor = pillBg, contentColor = pillFg)
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        TelemetryRow(
+            "GE Display-List Executions",
+            "${rs.geListExecutions} (${rs.geDrawCalls} draws, ${rs.geBlockTransfers} xfers)"
+        )
+        TelemetryRow("PSP Framebuffer Dimensions", fbSummary)
+        TelemetryRow("PSP Frames Produced", "${rs.pspFramesProduced}")
+        TelemetryRow("PSP Frames Presented", "${tel.pspFramesPresented}")
+        TelemetryRow(
+            "Vulkan / GLES Upload Status",
+            tel.textureUploadStatus.ifBlank { "Not uploaded" }
+        )
+        TelemetryRow(
+            "Last GE / Render Error",
+            combinedError.ifBlank { "None" },
+            valueColor = if (combinedError.isNotBlank()) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+        )
+    }
+
     TacticalCard(accentBorder = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)) {
         Text(
             text = "PSP HLE & Recompiler Compatibility Registry",

@@ -210,6 +210,7 @@ bool VulkanBackend::createInstance(bool enableSurfaceExtensions) {
     vkGetPhysicalDeviceProperties_ = loadInstanceProc<PFN_vkGetPhysicalDeviceProperties>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceProperties");
     vkGetPhysicalDeviceFeatures_ = loadInstanceProc<PFN_vkGetPhysicalDeviceFeatures>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceFeatures");
     vkGetPhysicalDeviceMemoryProperties_ = loadInstanceProc<PFN_vkGetPhysicalDeviceMemoryProperties>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceMemoryProperties");
+    vkGetPhysicalDeviceFormatProperties_ = loadInstanceProc<PFN_vkGetPhysicalDeviceFormatProperties>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceFormatProperties");
     vkGetPhysicalDeviceQueueFamilyProperties_ = loadInstanceProc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(vkGetInstanceProcAddr_, instance_, "vkGetPhysicalDeviceQueueFamilyProperties");
     vkEnumerateDeviceExtensionProperties_ = loadInstanceProc<PFN_vkEnumerateDeviceExtensionProperties>(vkGetInstanceProcAddr_, instance_, "vkEnumerateDeviceExtensionProperties");
     vkCreateDevice_ = loadInstanceProc<PFN_vkCreateDevice>(vkGetInstanceProcAddr_, instance_, "vkCreateDevice");
@@ -532,6 +533,20 @@ bool VulkanBackend::createSwapchainAndTargets(int32_t width, int32_t height) {
     scInfo.imageExtent = swapchainExtent_;
     scInfo.imageArrayLayers = 1;
     swapchainSupportsTransferDst_ = (surfCaps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+    supportsLinearBlit_ = true;
+    if (vkGetPhysicalDeviceFormatProperties_ && physicalDevice_ != VK_NULL_HANDLE) {
+        VkFormatProperties srcProps{};
+        VkFormatProperties dstProps{};
+        vkGetPhysicalDeviceFormatProperties_(physicalDevice_, VK_FORMAT_R8G8B8A8_UNORM, &srcProps);
+        vkGetPhysicalDeviceFormatProperties_(physicalDevice_, swapchainFormat_, &dstProps);
+        const bool srcBlitOk = (srcProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
+        const bool dstBlitOk = (dstProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+        if (!srcBlitOk || !dstBlitOk) {
+            swapchainSupportsTransferDst_ = false;
+            lastError_ = "Vulkan format does not support optimal-tiling blit to swapchain";
+        }
+        supportsLinearBlit_ = (srcProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    }
     scInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         (swapchainSupportsTransferDst_ ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u);
     scInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -910,7 +925,93 @@ bool VulkanBackend::renderTestFrame(
 
     telemetry.outputWidth = static_cast<int32_t>(swapchainExtent_.width);
     telemetry.outputHeight = static_cast<int32_t>(swapchainExtent_.height);
-    telemetry.gpuTimingAvailable = false; // Honest: VK timestamp queries not enabled in Phase 5 testbed
+    telemetry.gpuTimingAvailable = false; // Honest: VK timestamp queries not enabled
+    return true;
+}
+
+bool VulkanBackend::presentWaitingFrame(
+    const RenderConfig& /*config*/,
+    FrameTelemetry& telemetry
+) {
+    if (!initialized_ || swapchain_ == VK_NULL_HANDLE) {
+        lastError_ = "Vulkan swapchain not initialized";
+        return false;
+    }
+
+    vkWaitForFences_(device_, 1, &inFlightFence_, VK_TRUE, UINT64_MAX);
+
+    uint32_t imageIndex = 0;
+    VkResult acquireRes = vkAcquireNextImageKHR_(
+        device_, swapchain_, UINT64_MAX, imageAvailableSem_, VK_NULL_HANDLE, &imageIndex
+    );
+    if (acquireRes == VK_ERROR_OUT_OF_DATE_KHR) {
+        resize(static_cast<int32_t>(swapchainExtent_.width), static_cast<int32_t>(swapchainExtent_.height));
+        return true;
+    }
+    if (acquireRes != VK_SUCCESS && acquireRes != VK_SUBOPTIMAL_KHR) {
+        lastError_ = "vkAcquireNextImageKHR failed during waiting frame";
+        return false;
+    }
+
+    vkResetFences_(device_, 1, &inFlightFence_);
+    VkCommandBuffer cmd = commandBuffers_[imageIndex];
+    vkResetCommandBuffer_(cmd, 0);
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    vkBeginCommandBuffer_(cmd, &beginInfo);
+
+    VkClearValue clearVal{};
+    clearVal.color.float32[0] = 0.0f;
+    clearVal.color.float32[1] = 0.0f;
+    clearVal.color.float32[2] = 0.0f;
+    clearVal.color.float32[3] = 1.0f;
+
+    VkRenderPassBeginInfo rpBegin{};
+    rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpBegin.renderPass = renderPass_;
+    rpBegin.framebuffer = framebuffers_[imageIndex];
+    rpBegin.renderArea.offset = {0, 0};
+    rpBegin.renderArea.extent = swapchainExtent_;
+    rpBegin.clearValueCount = 1;
+    rpBegin.pClearValues = &clearVal;
+
+    vkCmdBeginRenderPass_(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdEndRenderPass_(cmd);
+    vkEndCommandBuffer_(cmd);
+
+    VkPipelineStageFlags waitStages[] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
+    VkSubmitInfo submitInfo{};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.waitSemaphoreCount = 1;
+    submitInfo.pWaitSemaphores = &imageAvailableSem_;
+    submitInfo.pWaitDstStageMask = waitStages;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &cmd;
+    submitInfo.signalSemaphoreCount = 1;
+    submitInfo.pSignalSemaphores = &renderFinishedSem_;
+
+    if (vkQueueSubmit_(graphicsQueue_, 1, &submitInfo, inFlightFence_) != VK_SUCCESS) {
+        lastError_ = "vkQueueSubmit failed during waiting frame";
+        return false;
+    }
+
+    VkPresentInfoKHR presentInfo{};
+    presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    presentInfo.waitSemaphoreCount = 1;
+    presentInfo.pWaitSemaphores = &renderFinishedSem_;
+    presentInfo.swapchainCount = 1;
+    presentInfo.pSwapchains = &swapchain_;
+    presentInfo.pImageIndices = &imageIndex;
+
+    VkResult presentRes = vkQueuePresentKHR_(graphicsQueue_, &presentInfo);
+    if (presentRes == VK_ERROR_OUT_OF_DATE_KHR || presentRes == VK_SUBOPTIMAL_KHR) {
+        resize(static_cast<int32_t>(swapchainExtent_.width), static_cast<int32_t>(swapchainExtent_.height));
+    }
+
+    telemetry.outputWidth = static_cast<int32_t>(swapchainExtent_.width);
+    telemetry.outputHeight = static_cast<int32_t>(swapchainExtent_.height);
+    telemetry.gpuTimingAvailable = false;
     return true;
 }
 
@@ -953,6 +1054,8 @@ void VulkanBackend::destroyStagingResources() {
     }
     stagingWidth_ = 0;
     stagingHeight_ = 0;
+    stagingImageInitialized_ = false;
+    lastUploadedSequence_ = 0;
 }
 
 bool VulkanBackend::ensureStagingResources(int32_t width, int32_t height) {
@@ -964,6 +1067,7 @@ bool VulkanBackend::ensureStagingResources(int32_t width, int32_t height) {
         !vkBindBufferMemory_ || !vkMapMemory_ || !vkCreateImage_ ||
         !vkGetImageMemoryRequirements_ || !vkBindImageMemory_ || !vkCmdPipelineBarrier_ ||
         !vkCmdCopyBufferToImage_ || !vkCmdBlitImage_ || !vkCmdClearColorImage_) {
+        lastError_ = "Missing required Vulkan transfer/blit function pointers";
         return false;
     }
     if (vkDeviceWaitIdle_) vkDeviceWaitIdle_(device_);
@@ -976,6 +1080,7 @@ bool VulkanBackend::ensureStagingResources(int32_t width, int32_t height) {
     bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer_(device_, &bufInfo, nullptr, &stagingBuffer_) != VK_SUCCESS) {
+        lastError_ = "vkCreateBuffer failed for PSP framebuffer staging buffer";
         destroyStagingResources();
         return false;
     }
@@ -986,6 +1091,7 @@ bool VulkanBackend::ensureStagingResources(int32_t width, int32_t height) {
         bufReqs.memoryTypeBits,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (hostMemIdx == UINT32_MAX) {
+        lastError_ = "No host-visible coherent Vulkan memory type for staging buffer";
         destroyStagingResources();
         return false;
     }
@@ -997,6 +1103,7 @@ bool VulkanBackend::ensureStagingResources(int32_t width, int32_t height) {
     if (vkAllocateMemory_(device_, &bufAlloc, nullptr, &stagingBufferMem_) != VK_SUCCESS ||
         vkBindBufferMemory_(device_, stagingBuffer_, stagingBufferMem_, 0) != VK_SUCCESS ||
         vkMapMemory_(device_, stagingBufferMem_, 0, byteSize, 0, &stagingMapped_) != VK_SUCCESS) {
+        lastError_ = "Failed to allocate/bind/map Vulkan staging buffer memory";
         destroyStagingResources();
         return false;
     }
@@ -1014,6 +1121,7 @@ bool VulkanBackend::ensureStagingResources(int32_t width, int32_t height) {
     imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage_(device_, &imgInfo, nullptr, &stagingImage_) != VK_SUCCESS) {
+        lastError_ = "vkCreateImage failed for PSP framebuffer staging image";
         destroyStagingResources();
         return false;
     }
@@ -1025,6 +1133,7 @@ bool VulkanBackend::ensureStagingResources(int32_t width, int32_t height) {
         devMemIdx = findMemoryType(imgReqs.memoryTypeBits, 0);
     }
     if (devMemIdx == UINT32_MAX) {
+        lastError_ = "No compatible Vulkan memory type for staging image";
         destroyStagingResources();
         return false;
     }
@@ -1035,12 +1144,15 @@ bool VulkanBackend::ensureStagingResources(int32_t width, int32_t height) {
     imgAlloc.memoryTypeIndex = devMemIdx;
     if (vkAllocateMemory_(device_, &imgAlloc, nullptr, &stagingImageMem_) != VK_SUCCESS ||
         vkBindImageMemory_(device_, stagingImage_, stagingImageMem_, 0) != VK_SUCCESS) {
+        lastError_ = "Failed to allocate/bind Vulkan staging image memory";
         destroyStagingResources();
         return false;
     }
 
     stagingWidth_ = width;
     stagingHeight_ = height;
+    stagingImageInitialized_ = false;
+    lastUploadedSequence_ = 0;
     return true;
 }
 
@@ -1048,11 +1160,22 @@ bool VulkanBackend::presentRgbaFrame(
     const uint32_t* rgbaPixels,
     int32_t width,
     int32_t height,
+    uint64_t frameSequence,
     const RenderConfig& /*config*/,
     FrameTelemetry& telemetry
 ) {
-    if (!initialized_ || swapchain_ == VK_NULL_HANDLE || !swapchainSupportsTransferDst_ ||
-        !rgbaPixels || width <= 0 || height <= 0) {
+    if (!initialized_ || swapchain_ == VK_NULL_HANDLE) {
+        lastError_ = "Vulkan swapchain not initialized";
+        return false;
+    }
+    if (!swapchainSupportsTransferDst_) {
+        if (lastError_.empty()) {
+            lastError_ = "Vulkan swapchain lacks VK_IMAGE_USAGE_TRANSFER_DST_BIT / blit support";
+        }
+        return false;
+    }
+    if (!rgbaPixels || width <= 0 || height <= 0) {
+        lastError_ = "Invalid PSP framebuffer dimensions or pixel buffer";
         return false;
     }
     if (!ensureStagingResources(width, height)) {
@@ -1060,17 +1183,23 @@ bool VulkanBackend::presentRgbaFrame(
     }
 
     vkWaitForFences_(device_, 1, &inFlightFence_, VK_TRUE, UINT64_MAX);
-    std::memcpy(stagingMapped_, rgbaPixels, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+
+    const bool needsUpload = !stagingImageInitialized_ || frameSequence == 0 || frameSequence != lastUploadedSequence_;
+    if (needsUpload) {
+        std::memcpy(stagingMapped_, rgbaPixels, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+    }
 
     uint32_t imageIndex = 0;
     VkResult acquireRes = vkAcquireNextImageKHR_(
         device_, swapchain_, UINT64_MAX, imageAvailableSem_, VK_NULL_HANDLE, &imageIndex);
     if (acquireRes == VK_ERROR_OUT_OF_DATE_KHR) {
         resize(static_cast<int32_t>(swapchainExtent_.width), static_cast<int32_t>(swapchainExtent_.height));
-        return true;
+        lastError_ = "Vulkan swapchain out of date; resized";
+        return false;
     }
     if (acquireRes != VK_SUCCESS && acquireRes != VK_SUBOPTIMAL_KHR) {
-        lastError_ = "vkAcquireNextImageKHR failed during guest frame blit";
+        lastError_ = "vkAcquireNextImageKHR failed during guest frame blit (VkResult=" +
+            std::to_string(static_cast<int>(acquireRes)) + ")";
         return false;
     }
 
@@ -1100,19 +1229,29 @@ bool VulkanBackend::presentRgbaFrame(
         vkCmdPipelineBarrier_(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
     };
 
-    // 1. Copy staging buffer -> stagingImage_
-    barrier(stagingImage_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            0, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    // 1. Copy staging buffer -> stagingImage_ when a new guest framebuffer arrived.
+    if (needsUpload) {
+        const VkImageLayout prevLayout = stagingImageInitialized_
+            ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+            : VK_IMAGE_LAYOUT_UNDEFINED;
+        const VkAccessFlags prevAccess = stagingImageInitialized_ ? VK_ACCESS_TRANSFER_READ_BIT : 0;
+        const VkPipelineStageFlags prevStage = stagingImageInitialized_
+            ? VK_PIPELINE_STAGE_TRANSFER_BIT
+            : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 
-    VkBufferImageCopy copyRegion{};
-    copyRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copyRegion.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u};
-    vkCmdCopyBufferToImage_(cmd, stagingBuffer_, stagingImage_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+        barrier(stagingImage_, prevLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                prevAccess, VK_ACCESS_TRANSFER_WRITE_BIT,
+                prevStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-    barrier(stagingImage_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy copyRegion{};
+        copyRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copyRegion.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u};
+        vkCmdCopyBufferToImage_(cmd, stagingBuffer_, stagingImage_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+
+        barrier(stagingImage_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
 
     // 2. Transition swapchain image to TRANSFER_DST, clear letterbox bars, and blit
     VkImage swapImg = swapchainImages_[imageIndex];
@@ -1147,7 +1286,8 @@ bool VulkanBackend::presentRgbaFrame(
     blit.dstOffsets[0] = {blitX, blitY, 0};
     blit.dstOffsets[1] = {blitX + blitW, blitY + blitH, 1};
     vkCmdBlitImage_(cmd, stagingImage_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    swapImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                    swapImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                    supportsLinearBlit_ ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 
     barrier(swapImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0,
@@ -1166,9 +1306,16 @@ bool VulkanBackend::presentRgbaFrame(
     submitInfo.signalSemaphoreCount = 1;
     submitInfo.pSignalSemaphores = &renderFinishedSem_;
 
-    if (vkQueueSubmit_(graphicsQueue_, 1, &submitInfo, inFlightFence_) != VK_SUCCESS) {
-        lastError_ = "vkQueueSubmit failed during guest frame blit";
+    VkResult submitRes = vkQueueSubmit_(graphicsQueue_, 1, &submitInfo, inFlightFence_);
+    if (submitRes != VK_SUCCESS) {
+        lastError_ = "vkQueueSubmit failed during guest frame blit (VkResult=" +
+            std::to_string(static_cast<int>(submitRes)) + ")";
         return false;
+    }
+
+    if (needsUpload) {
+        stagingImageInitialized_ = true;
+        lastUploadedSequence_ = frameSequence;
     }
 
     VkPresentInfoKHR presentInfo{};
@@ -1184,11 +1331,15 @@ bool VulkanBackend::presentRgbaFrame(
         resize(static_cast<int32_t>(swapchainExtent_.width), static_cast<int32_t>(swapchainExtent_.height));
     }
 
+    lastError_.clear();
     telemetry.outputWidth = dstW;
     telemetry.outputHeight = dstH;
     telemetry.internalWidth = width;
     telemetry.internalHeight = height;
     telemetry.gpuTimingAvailable = false;
+    telemetry.textureUploadStatus = std::string(needsUpload ? "Vulkan uploaded " : "Vulkan blitted cached ") +
+        std::to_string(width) + "x" + std::to_string(height) + " RGBA8 (seq #" +
+        std::to_string(frameSequence) + ")";
     return true;
 }
 

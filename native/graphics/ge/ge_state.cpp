@@ -1196,7 +1196,7 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
     }
 
     for (std::uint32_t steps = 0; steps < 2'000'000u; ++steps) {
-        if (stall != 0u && pc == stall) return pc;
+        if (stall != 0u && GuestMemory::canonical(pc) == GuestMemory::canonical(stall)) return pc;
         if (!memory.contains(pc, 4u)) return pc;
         const std::uint32_t word = memory.load32(pc);
         const std::uint32_t command = word >> 24u;

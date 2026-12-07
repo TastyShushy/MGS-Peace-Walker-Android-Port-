@@ -74,6 +74,9 @@ void PeaceWalkerRuntimeSession::clearFramebuffer() {
     framebufferRgba_.clear();
     fbWidth_ = 0u;
     fbHeight_ = 0u;
+    fbStride_ = 0u;
+    fbPixelFormat_ = 0u;
+    fbAddress_ = 0u;
     fbSequence_ = 0u;
 }
 
@@ -87,6 +90,7 @@ bool PeaceWalkerRuntimeSession::start(
     const std::string &cacheDir) {
     stop();
     clearFramebuffer();
+    rasterizer_.clearCache();
     geDrawCalls_.store(0u);
     presentedFrames_.store(0u);
     stopRequested_.store(false);
@@ -190,7 +194,7 @@ bool PeaceWalkerRuntimeSession::start(
 
         const auto summary = pw::profile::install_peace_walker_profile(*runtime_, *elf, paths);
 
-        // Wire guest sceDisplaySetFrameBuf hook to convert PSP VRAM -> RGBA8888 for the GPU backend.
+        // Wire guest sceDisplaySetFrameBuf / dirty-VRAM hook to convert PSP VRAM -> RGBA8888 for the GPU backend.
         pw::hle::set_frame_present_hook([this](psprecomp::Runtime &rt, const pw::hle::FramePresentInfo &info) {
             if (info.framebuffer == 0u || info.width == 0u || info.height == 0u) return;
             const std::uint32_t w = std::min<std::uint32_t>(info.width, 480u);
@@ -199,12 +203,22 @@ bool PeaceWalkerRuntimeSession::start(
             const std::uint32_t bpp = (info.pixel_format == 3u) ? 4u : 2u;
             const std::size_t bytesNeeded = static_cast<std::size_t>(stride) * h * bpp;
             const std::uint8_t *src = rt.memory().raw_pointer(info.framebuffer, bytesNeeded);
-            if (!src) return;
+            if (!src) {
+                char errBuf[128];
+                std::snprintf(errBuf, sizeof(errBuf),
+                              "sceDisplaySetFrameBuf address 0x%08X (%ux%u stride=%u fmt=%u) outside guest VRAM",
+                              info.framebuffer, w, h, stride, info.pixel_format);
+                pw::hle::record_ge_error(errBuf);
+                return;
+            }
 
             std::lock_guard<std::mutex> lock(fbMutex_);
             framebufferRgba_.resize(static_cast<std::size_t>(w) * h);
             fbWidth_ = w;
             fbHeight_ = h;
+            fbStride_ = stride;
+            fbPixelFormat_ = info.pixel_format & 3u;
+            fbAddress_ = info.framebuffer;
 
             for (std::uint32_t y = 0u; y < h; ++y) {
                 std::uint32_t *dstRow = framebufferRgba_.data() + static_cast<std::size_t>(y) * w;
@@ -230,10 +244,13 @@ bool PeaceWalkerRuntimeSession::start(
             presentedFrames_.fetch_add(1u, std::memory_order_relaxed);
         });
 
-        // Wire GE display-list draw hook for telemetry and software clear-mode fallback.
-        pw::hle::set_ge_draw_hook([this](const pw::gpu::DrawCall &draw, const psprecomp::GuestMemory & /*mem*/) {
+        // Wire GE display-list draw hook to execute decoded PSP GE primitives directly into guest VRAM.
+        pw::hle::set_ge_draw_hook([this](const pw::gpu::DrawCall &draw, psprecomp::GuestMemory &mem) {
             geDrawCalls_.fetch_add(1u, std::memory_order_relaxed);
-            (void)draw;
+            std::string err;
+            if (!rasterizer_.rasterize(draw, mem, &err) && !err.empty()) {
+                pw::hle::record_ge_error(err);
+            }
         });
 
         pw::kernel::kernel().set_pacing_enabled(true);
@@ -348,13 +365,36 @@ bool PeaceWalkerRuntimeSession::copyLatestFramebuffer(
     return true;
 }
 
+bool PeaceWalkerRuntimeSession::isActive() const {
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    return status_.state == RuntimeSessionState::Running || status_.state == RuntimeSessionState::Ready;
+}
+
 RuntimeSessionStatus PeaceWalkerRuntimeSession::getStatus() const {
     std::lock_guard<std::mutex> lock(statusMutex_);
     RuntimeSessionStatus snapshot = status_;
+    const auto geMetrics = pw::hle::get_ge_runtime_metrics();
+    snapshot.geListExecutions = geMetrics.ge_list_executions;
+    snapshot.geBlockTransfers = geMetrics.ge_block_transfers;
+    snapshot.geUnhandledCommands = geMetrics.ge_unhandled_commands;
+    snapshot.lastGeError = geMetrics.last_ge_error;
+
+    const std::uint64_t produced = presentedFrames_.load(std::memory_order_relaxed);
+    snapshot.presentedFrames = produced;
+    snapshot.pspFramesProduced = produced;
+    snapshot.geDrawCalls = std::max(geDrawCalls_.load(std::memory_order_relaxed), geMetrics.ge_draw_calls);
+
+    {
+        std::lock_guard<std::mutex> fbLock(fbMutex_);
+        snapshot.fbWidth = fbWidth_;
+        snapshot.fbHeight = fbHeight_;
+        snapshot.fbStride = fbStride_;
+        snapshot.fbPixelFormat = fbPixelFormat_;
+        snapshot.fbAddress = fbAddress_;
+    }
+
     if (snapshot.state == RuntimeSessionState::Running) {
         snapshot.vblankCount = pw::kernel::kernel().vblank_count();
-        snapshot.presentedFrames = presentedFrames_.load(std::memory_order_relaxed);
-        snapshot.geDrawCalls = geDrawCalls_.load(std::memory_order_relaxed);
         if (runtime_) {
             snapshot.dispatchCount = runtime_->dispatch_work_count();
         }

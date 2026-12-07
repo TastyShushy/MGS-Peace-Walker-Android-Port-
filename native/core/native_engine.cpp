@@ -278,6 +278,8 @@ void NativeEngine::renderLoop(
     float dynamicScale = 1.0f;
     int32_t lastHintedFps = -1;
     uint64_t frameCounter = 0;
+    uint64_t pspFramesPresented = 0;
+    std::string lastRenderError;
 
     std::vector<uint32_t> guestRgbaBuffer;
     uint32_t guestWidth = 0;
@@ -310,8 +312,12 @@ void NativeEngine::renderLoop(
         const auto frameStart = Clock::now();
         const double elapsedSec = std::chrono::duration<double>(frameStart - startTime).count();
 
+        const bool runtimeActive = runtimeSession_.isActive();
         FrameTelemetry localTel{};
         localTel.activeBackend = backend->getBackendType();
+        localTel.runtimeActive = runtimeActive;
+        localTel.pspFramesPresented = pspFramesPresented;
+        localTel.lastRenderError = lastRenderError;
         localTel.statusMessage = initNote;
 
         const float effectiveScale = localConfig.dynamicResolutionEnabled
@@ -327,30 +333,71 @@ void NativeEngine::renderLoop(
         localTel.internalHeight = internalDims.height;
         localTel.currentDynamicScale = effectiveScale;
 
-        bool framePresented = false;
-        if (runtimeSession_.copyLatestFramebuffer(guestRgbaBuffer, guestWidth, guestHeight, guestSequence) &&
-            guestWidth > 0 && guestHeight > 0) {
-            framePresented = backend->presentRgbaFrame(
-                guestRgbaBuffer.data(),
-                static_cast<int32_t>(guestWidth),
-                static_cast<int32_t>(guestHeight),
-                localConfig,
-                localTel
-            );
-            if (framePresented) {
-                localTel.internalWidth = static_cast<int32_t>(guestWidth);
-                localTel.internalHeight = static_cast<int32_t>(guestHeight);
-                localTel.statusMessage = initNote + " | Guest VRAM " +
-                    std::to_string(guestWidth) + "x" + std::to_string(guestHeight);
+        bool loopFrameOk = false;
+        if (runtimeActive) {
+            if (runtimeSession_.copyLatestFramebuffer(guestRgbaBuffer, guestWidth, guestHeight, guestSequence) &&
+                guestWidth > 0 && guestHeight > 0) {
+                const bool presented = backend->presentRgbaFrame(
+                    guestRgbaBuffer.data(),
+                    static_cast<int32_t>(guestWidth),
+                    static_cast<int32_t>(guestHeight),
+                    guestSequence,
+                    localConfig,
+                    localTel
+                );
+                if (presented) {
+                    ++pspFramesPresented;
+                    lastRenderError.clear();
+                    localTel.presentingGuestFrame = true;
+                    localTel.pspFramesPresented = pspFramesPresented;
+                    localTel.lastPresentedGuestSeq = guestSequence;
+                    localTel.lastRenderError.clear();
+                    localTel.internalWidth = static_cast<int32_t>(guestWidth);
+                    localTel.internalHeight = static_cast<int32_t>(guestHeight);
+                    localTel.statusMessage = initNote + " | Presenting PSP VRAM " +
+                        std::to_string(guestWidth) + "x" + std::to_string(guestHeight) +
+                        " (frame #" + std::to_string(guestSequence) + ")";
+                    loopFrameOk = true;
+                } else {
+                    lastRenderError = backend->getLastError();
+                    PW_ENG_LOGW("presentRgbaFrame failed: %s", lastRenderError.c_str());
+                    localTel.presentingGuestFrame = false;
+                    localTel.lastRenderError = lastRenderError;
+                    localTel.textureUploadStatus = "Upload/present failed: " + lastRenderError;
+                    localTel.statusMessage = initNote + " | PSP framebuffer present error";
+                    // Never fall back to the test grid while Peace Walker runtime is active.
+                    loopFrameOk = backend->presentWaitingFrame(localConfig, localTel);
+                }
+            } else {
+                // Runtime is active, waiting for the first real PSP framebuffer from sceDisplaySetFrameBuf / GE.
+                localTel.presentingGuestFrame = false;
+                localTel.internalWidth = 0;
+                localTel.internalHeight = 0;
+                localTel.textureUploadStatus = "Waiting for first PSP framebuffer (sceDisplaySetFrameBuf / GE)";
+                localTel.statusMessage = initNote + " | Peace Walker runtime active — awaiting PSP framebuffer";
+                loopFrameOk = backend->presentWaitingFrame(localConfig, localTel);
+                if (!loopFrameOk) {
+                    lastRenderError = backend->getLastError();
+                    localTel.lastRenderError = lastRenderError;
+                }
+            }
+        } else {
+            localTel.presentingGuestFrame = false;
+            localTel.textureUploadStatus = "Idle (runtime stopped — test pattern active)";
+            loopFrameOk = backend->renderTestFrame(elapsedSec, localConfig, localTel);
+            if (!loopFrameOk) {
+                lastRenderError = backend->getLastError();
+                PW_ENG_LOGW("renderTestFrame returned false: %s", lastRenderError.c_str());
             }
         }
 
-        if (!framePresented) {
-            if (!backend->renderTestFrame(elapsedSec, localConfig, localTel)) {
-                PW_ENG_LOGW("renderTestFrame returned false: %s", backend->getLastError().c_str());
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                continue;
+        if (!loopFrameOk) {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                telemetry_ = localTel;
             }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            continue;
         }
 
         const auto workDone = Clock::now();

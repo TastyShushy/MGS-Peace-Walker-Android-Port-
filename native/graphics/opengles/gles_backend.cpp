@@ -428,14 +428,57 @@ bool OpenGLESBackend::renderTestFrame(
     return true;
 }
 
+bool OpenGLESBackend::presentWaitingFrame(
+    const RenderConfig& /*config*/,
+    FrameTelemetry& telemetry
+) {
+    if (!initialized_ || display_ == EGL_NO_DISPLAY || surface_ == EGL_NO_SURFACE) {
+        lastError_ = "OpenGL ES surface not initialized";
+        return false;
+    }
+
+    EGLint actualW = surfaceWidth_;
+    EGLint actualH = surfaceHeight_;
+    eglQuerySurface(display_, surface_, EGL_WIDTH, &actualW);
+    eglQuerySurface(display_, surface_, EGL_HEIGHT, &actualH);
+    if (actualW > 0 && actualH > 0) {
+        surfaceWidth_ = actualW;
+        surfaceHeight_ = actualH;
+    }
+
+    glViewport(0, 0, surfaceWidth_, surfaceHeight_);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (!eglSwapBuffers(display_, surface_)) {
+        lastError_ = "eglSwapBuffers failed during waiting frame";
+        return false;
+    }
+
+    telemetry.outputWidth = surfaceWidth_;
+    telemetry.outputHeight = surfaceHeight_;
+    telemetry.gpuTimingAvailable = false;
+    return true;
+}
+
 bool OpenGLESBackend::presentRgbaFrame(
     const uint32_t* rgbaPixels,
     int32_t width,
     int32_t height,
+    uint64_t frameSequence,
     const RenderConfig& /*config*/,
     FrameTelemetry& telemetry
 ) {
-    if (!initialized_ || !rgbaPixels || width <= 0 || height <= 0 || blitProgram_ == 0 || fbTexture_ == 0) {
+    if (!initialized_ || display_ == EGL_NO_DISPLAY || surface_ == EGL_NO_SURFACE) {
+        lastError_ = "OpenGL ES context/surface not initialized";
+        return false;
+    }
+    if (!rgbaPixels || width <= 0 || height <= 0) {
+        lastError_ = "Invalid PSP framebuffer dimensions or pixel buffer";
+        return false;
+    }
+    if (blitProgram_ == 0 || fbTexture_ == 0) {
+        lastError_ = "OpenGL ES framebuffer blit shader/texture unavailable";
         return false;
     }
 
@@ -471,12 +514,23 @@ bool OpenGLESBackend::presentRgbaFrame(
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, fbTexture_);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    if (fbTexWidth_ != width || fbTexHeight_ != height) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgbaPixels);
-        fbTexWidth_ = width;
-        fbTexHeight_ = height;
-    } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgbaPixels);
+    const bool needsUpload = (fbTexWidth_ != width || fbTexHeight_ != height ||
+                              frameSequence == 0 || frameSequence != lastUploadedSequence_);
+    if (needsUpload) {
+        if (fbTexWidth_ != width || fbTexHeight_ != height) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgbaPixels);
+            fbTexWidth_ = width;
+            fbTexHeight_ = height;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgbaPixels);
+        }
+        const GLenum glErr = glGetError();
+        if (glErr != GL_NO_ERROR) {
+            lastError_ = "GLES texture upload failed (glError=" + std::to_string(static_cast<unsigned>(glErr)) + ")";
+            glBindTexture(GL_TEXTURE_2D, 0);
+            return false;
+        }
+        lastUploadedSequence_ = frameSequence;
     }
 
     glUseProgram(blitProgram_);
@@ -504,11 +558,15 @@ bool OpenGLESBackend::presentRgbaFrame(
         return false;
     }
 
+    lastError_.clear();
     telemetry.outputWidth = surfaceWidth_;
     telemetry.outputHeight = surfaceHeight_;
     telemetry.internalWidth = width;
     telemetry.internalHeight = height;
     telemetry.gpuTimingAvailable = false;
+    telemetry.textureUploadStatus = std::string(needsUpload ? "OpenGL ES uploaded " : "OpenGL ES drew cached ") +
+        std::to_string(width) + "x" + std::to_string(height) + " RGBA8 (seq #" +
+        std::to_string(frameSequence) + ")";
     return true;
 }
 
@@ -530,6 +588,7 @@ void OpenGLESBackend::shutdown() {
                     fbTexture_ = 0;
                     fbTexWidth_ = 0;
                     fbTexHeight_ = 0;
+                    lastUploadedSequence_ = 0;
                 }
             }
         }

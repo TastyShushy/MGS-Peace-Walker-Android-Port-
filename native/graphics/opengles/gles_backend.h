@@ -24,10 +24,15 @@ public:
         const RenderConfig& config,
         FrameTelemetry& telemetry
     ) override;
+    bool presentWaitingFrame(
+        const RenderConfig& config,
+        FrameTelemetry& telemetry
+    ) override;
     bool presentRgbaFrame(
         const uint32_t* rgbaPixels,
         int32_t width,
         int32_t height,
+        uint64_t frameSequence,
         const RenderConfig& config,
         FrameTelemetry& telemetry
     ) override;
@@ -57,6 +62,7 @@ private:
     GLuint fbTexture_ = 0;
     int32_t fbTexWidth_ = 0;
     int32_t fbTexHeight_ = 0;
+    uint64_t lastUploadedSequence_ = 0;
 
     int32_t surfaceWidth_ = 0;
     int32_t surfaceHeight_ = 0;

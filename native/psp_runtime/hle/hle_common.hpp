@@ -140,10 +140,21 @@ struct FramePresentInfo {
     std::uint32_t pixel_format{3u};
 };
 using FramePresentHook = std::function<void(Runtime &, const FramePresentInfo &)>;
-using GeDrawHook = std::function<void(const pw::gpu::DrawCall &, const GuestMemory &)>;
+using GeDrawHook = std::function<void(const pw::gpu::DrawCall &, GuestMemory &)>;
+
+struct GeRuntimeMetrics {
+    std::uint64_t ge_list_submissions{0u};
+    std::uint64_t ge_list_executions{0u};
+    std::uint64_t ge_draw_calls{0u};
+    std::uint64_t ge_block_transfers{0u};
+    std::uint64_t ge_unhandled_commands{0u};
+    std::string last_ge_error;
+};
 
 void set_frame_present_hook(FramePresentHook hook);
 void set_ge_draw_hook(GeDrawHook hook);
+void record_ge_error(std::string_view error);
+[[nodiscard]] GeRuntimeMetrics get_ge_runtime_metrics();
 
 // Direct file read helper used by sceKernelLoadModuleByID.
 [[nodiscard]] std::size_t read_open_file(std::uint32_t fd, std::uint64_t offset, std::uint8_t *output, std::size_t size);

@@ -251,8 +251,18 @@ object NativeBridge {
                 stubbedImports = json.optInt("stubbedImports", 0),
                 vblankCount = json.optLong("vblankCount", 0L),
                 presentedFrames = json.optLong("presentedFrames", 0L),
+                pspFramesProduced = json.optLong("pspFramesProduced", json.optLong("presentedFrames", 0L)),
+                geListExecutions = json.optLong("geListExecutions", 0L),
                 geDrawCalls = json.optLong("geDrawCalls", 0L),
+                geBlockTransfers = json.optLong("geBlockTransfers", 0L),
+                geUnhandledCommands = json.optLong("geUnhandledCommands", 0L),
+                fbWidth = json.optInt("fbWidth", 0),
+                fbHeight = json.optInt("fbHeight", 0),
+                fbStride = json.optInt("fbStride", 0),
+                fbPixelFormat = json.optInt("fbPixelFormat", 0),
+                fbAddressHex = json.optString("fbAddressHex", "0x00000000"),
                 dispatchCount = json.optLong("dispatchCount", 0L),
+                lastGeError = json.optString("lastGeError", ""),
                 statusMessage = json.optString("statusMessage", "Runtime idle")
             )
         }.getOrElse {
@@ -278,6 +288,10 @@ object NativeBridge {
                 minFrameTimeMs = json.optDouble("minFrameTimeMs", 0.0),
                 maxFrameTimeMs = json.optDouble("maxFrameTimeMs", 0.0),
                 totalFrames = json.optLong("totalFrames", 0L),
+                pspFramesPresented = json.optLong("pspFramesPresented", 0L),
+                lastPresentedGuestSeq = json.optLong("lastPresentedGuestSeq", 0L),
+                presentingGuestFrame = json.optBoolean("presentingGuestFrame", false),
+                runtimeActive = json.optBoolean("runtimeActive", false),
                 internalWidth = json.optInt("internalWidth", 0),
                 internalHeight = json.optInt("internalHeight", 0),
                 outputWidth = json.optInt("outputWidth", 0),
@@ -285,6 +299,8 @@ object NativeBridge {
                 dynamicScale = json.optDouble("dynamicScale", 1.0).toFloat(),
                 gpuTimingAvailable = json.optBoolean("gpuTimingAvailable", false),
                 framePacingMode = json.optString("framePacingMode", "Uninitialized"),
+                textureUploadStatus = json.optString("textureUploadStatus", "Not uploaded"),
+                lastRenderError = json.optString("lastRenderError", ""),
                 statusMessage = json.optString("statusMessage", "Idle")
             )
         }.getOrElse { FrameTelemetryModel(statusMessage = "Telemetry parse error: ${it.message}") }

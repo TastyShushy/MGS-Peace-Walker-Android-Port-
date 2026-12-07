@@ -20,16 +20,22 @@ public:
         const RenderConfig& config,
         FrameTelemetry& telemetry
     ) = 0;
+    virtual bool presentWaitingFrame(
+        const RenderConfig& config,
+        FrameTelemetry& telemetry
+    ) = 0;
     virtual bool presentRgbaFrame(
         const uint32_t* rgbaPixels,
         int32_t width,
         int32_t height,
+        uint64_t frameSequence,
         const RenderConfig& config,
         FrameTelemetry& telemetry
     ) {
         (void)rgbaPixels;
         (void)width;
         (void)height;
+        (void)frameSequence;
         (void)config;
         (void)telemetry;
         return false;
